@@ -1,0 +1,44 @@
+[package]
+name = "qati"
+version = "1.0.0"
+edition = "2021"
+build = "build.rs"
+description = "Combine multiple internet connections on Windows (USB phones, Wi-Fi, Ethernet) into faster downloads, plus an embeddable Rust multi-WAN engine."
+license = "MIT"
+repository = "https://github.com/P34SANT/Qati"
+readme = "README.md"
+
+[features]
+default = ["gui"]
+gui = ["dep:iced", "dep:tray-icon"]
+
+[lib]
+name = "qati"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qati"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+socket2 = "0.6"
+tun = { version = "0.8", features = ["async"] }
+ipstack = "1.0.1"
+iced = { version = "0.14", features = ["tokio", "canvas", "svg"], optional = true }
+tray-icon = { version = "0.28", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+directories = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_UI_Shell", "Win32_Networking_WinInet", "Win32_System_Registry"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

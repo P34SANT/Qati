@@ -1,0 +1,6 @@
+/target
+/Qati-Release
+*.log
+*.tmp
+*.zip
+.DS_Store
