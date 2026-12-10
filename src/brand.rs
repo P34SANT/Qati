@@ -1,6 +1,23 @@
+use crate::config::AccentColor;
+
+fn accent_rgb(accent: AccentColor) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    // Returns (main_rgb, light_rgb, rim_rgb)
+    match accent {
+        AccentColor::Purple => ([168.0, 85.0, 247.0], [192.0, 132.0, 252.0], [76.0, 29.0, 149.0]),
+        AccentColor::Orange => ([251.0, 146.0, 60.0], [253.0, 186.0, 116.0], [154.0, 52.0, 18.0]),
+        AccentColor::Emerald => ([52.0, 211.0, 153.0], [110.0, 231.0, 183.0], [6.0, 95.0, 70.0]),
+        AccentColor::Crimson => ([244.0, 63.0, 94.0], [253.0, 164.0, 175.0], [136.0, 19.0, 55.0]),
+        AccentColor::White => ([244.0, 244.0, 245.0], [255.0, 255.0, 255.0], [82.0, 82.0, 91.0]),
+    }
+}
+
 /// Procedural anti-aliased Qati `Q` emblem renderer used for the window icon,
-/// taskbar icon, system tray icon, and in-app brand badge.
+/// taskbar icon, and system tray icon (matching the user's selected accent & live status).
 pub fn render_q_logo_rgba(size: u32, active_dot: bool) -> Vec<u8> {
+    render_q_logo_rgba_accent(size, AccentColor::Purple, active_dot)
+}
+
+pub fn render_q_logo_rgba_accent(size: u32, accent: AccentColor, active_dot: bool) -> Vec<u8> {
     let s = size.max(16) as usize;
     let mut rgba = vec![0u8; s * s * 4];
     let sf = s as f32;
@@ -11,6 +28,7 @@ pub fn render_q_logo_rgba(size: u32, active_dot: bool) -> Vec<u8> {
 
     let ring_r = sf * 0.26;
     let ring_half_w = (sf * 0.085).max(1.25);
+    let (main_c, light_c, rim_c) = accent_rgb(accent);
 
     for y in 0..s {
         for x in 0..s {
@@ -27,23 +45,23 @@ pub fn render_q_logo_rgba(size: u32, active_dot: bool) -> Vec<u8> {
                 continue;
             }
 
-            // Base obsidian fill + subtle dark-violet rim
+            // Base obsidian fill + subtle accent rim
             let rim = ((outside + 1.6).max(0.0) / 1.6).clamp(0.0, 1.0);
-            let mut r = 9.0 + rim * 52.0;
-            let mut g = 9.0 + rim * 20.0;
-            let mut b = 13.0 + rim * 85.0;
+            let mut r = 9.0 + rim * (rim_c[0] * 0.68);
+            let mut g = 9.0 + rim * (rim_c[1] * 0.68);
+            let mut b = 13.0 + rim * (rim_c[2] * 0.68);
 
-            // Subtle top-left purple glow inside badge
-            let grad = ((1.0 - ((px + py) / sf + 0.5)).clamp(0.0, 1.0)) * 0.35;
-            r += grad * 28.0;
-            g += grad * 10.0;
-            b += grad * 48.0;
+            // Subtle top-left accent glow inside badge
+            let grad = ((1.0 - ((px + py) / sf + 0.5)).clamp(0.0, 1.0)) * 0.28;
+            r += grad * (rim_c[0] * 0.45);
+            g += grad * (rim_c[1] * 0.45);
+            b += grad * (rim_c[2] * 0.45);
 
             // Q ring SDF
             let dist_center = px.hypot(py);
             let ring_sdf = (dist_center - ring_r).abs() - ring_half_w;
 
-            // Q diagonal tail from (0.08*sf, 0.08*sf) to (0.31*sf, 0.31*sf)
+            // Q diagonal tail
             let ax = sf * 0.06;
             let ay = sf * 0.06;
             let bx = sf * 0.29;
@@ -57,11 +75,10 @@ pub fn render_q_logo_rgba(size: u32, active_dot: bool) -> Vec<u8> {
             let q_alpha = (0.6 - q_sdf).clamp(0.0, 1.0);
 
             if q_alpha > 0.0 {
-                // Electric purple gradient across the Q glyph (#A855F7 -> #C084FC)
                 let shade = (1.0 - (py / sf + 0.35)).clamp(0.0, 1.0);
-                let qr = 168.0 + shade * 24.0;
-                let qg = 85.0 + shade * 47.0;
-                let qb = 247.0 + shade * 5.0;
+                let qr = main_c[0] + shade * (light_c[0] - main_c[0]);
+                let qg = main_c[1] + shade * (light_c[1] - main_c[1]);
+                let qb = main_c[2] + shade * (light_c[2] - main_c[2]);
                 r = r * (1.0 - q_alpha) + qr * q_alpha;
                 g = g * (1.0 - q_alpha) + qg * q_alpha;
                 b = b * (1.0 - q_alpha) + qb * q_alpha;
@@ -70,7 +87,7 @@ pub fn render_q_logo_rgba(size: u32, active_dot: bool) -> Vec<u8> {
             if active_dot {
                 let dx = x as f32 - sf * 0.78;
                 let dy = y as f32 - sf * 0.78;
-                let dot_sdf = dx.hypot(dy) - (sf * 0.11).max(2.0);
+                let dot_sdf = dx.hypot(dy) - (sf * 0.12).max(2.2);
                 let dot_alpha = (0.6 - dot_sdf).clamp(0.0, 1.0);
                 if dot_alpha > 0.0 {
                     r = r * (1.0 - dot_alpha) + 34.0 * dot_alpha;

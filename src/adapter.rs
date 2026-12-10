@@ -312,11 +312,8 @@ pub fn discover_adapters() -> Vec<AdapterInfo> {
 
                             let kind =
                                 classify_adapter_kind(aa.IfType, &friendly_name, &description);
-                            let metric = if route.metric > 0 {
-                                route.metric
-                            } else {
-                                aa.Ipv4Metric
-                            };
+                            // Windows effective route metric = InterfaceMetric + RouteMetric.
+                            let metric = aa.Ipv4Metric.saturating_add(route.metric);
                             let link_speed_mbps = if aa.ReceiveLinkSpeed == u64::MAX {
                                 0
                             } else {
@@ -375,7 +372,8 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
 pub struct NetworkWatcher {
     route_handle: windows_sys::Win32::Foundation::HANDLE,
     addr_handle: windows_sys::Win32::Foundation::HANDLE,
-    notify: Arc<Notify>,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>,
+    debounce_task: tokio::task::JoinHandle<()>,
     _ctx: Box<Arc<Notify>>,
 }
 
@@ -422,34 +420,62 @@ impl NetworkWatcher {
         let mut route_handle: HANDLE = std::ptr::null_mut();
         let mut addr_handle: HANDLE = std::ptr::null_mut();
 
-        unsafe {
-            let _ = NotifyRouteChange2(
+        let (route_ok, addr_ok) = unsafe {
+            let r1 = NotifyRouteChange2(
                 AF_INET,
                 Some(on_route_change),
                 ctx_ptr,
                 false,
                 &mut route_handle,
             );
-            let _ = NotifyUnicastIpAddressChange(
+            let r2 = NotifyUnicastIpAddressChange(
                 AF_INET,
                 Some(on_addr_change),
                 ctx_ptr,
                 false,
                 &mut addr_handle,
             );
-        }
+            (r1 == 0, r2 == 0)
+        };
+
+        // Dedicated debounce task so `wait_change()` inside `tokio::select!` is 100% cancel-safe
+        // and never gets starved by the 250ms metrics ticker.
+        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        let fallback_poll = !route_ok && !addr_ok;
+        let debounce_task = tokio::spawn(async move {
+            loop {
+                if fallback_poll {
+                    tokio::select! {
+                        _ = notify.notified() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
+                } else {
+                    notify.notified().await;
+                }
+                // Coalesce rapid Win32 route/address bursts for 350ms before signaling orchestrator.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(350);
+                loop {
+                    tokio::select! {
+                        _ = notify.notified() => continue,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                    }
+                }
+                let _ = tx.try_send(());
+            }
+        });
 
         Self {
             route_handle,
             addr_handle,
-            notify,
+            rx: tokio::sync::Mutex::new(rx),
+            debounce_task,
             _ctx: ctx,
         }
     }
 
     pub async fn wait_change(&self) {
-        self.notify.notified().await;
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let mut guard = self.rx.lock().await;
+        let _ = guard.recv().await;
     }
 }
 
@@ -457,6 +483,7 @@ impl NetworkWatcher {
 impl Drop for NetworkWatcher {
     fn drop(&mut self) {
         use windows_sys::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
+        self.debounce_task.abort();
         unsafe {
             if !self.route_handle.is_null() {
                 CancelMibChangeNotify2(self.route_handle);

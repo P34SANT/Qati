@@ -1,13 +1,13 @@
 use crate::adapter::{QATI_TUN_ADDR, QATI_TUN_NAME};
 use crate::config::QatiConfig;
 use crate::egress::{
-    copy_bidirectional_counted, create_pinned_udp_socket, dial_tcp_with_racing,
-    extract_http_host, extract_tls_sni, is_public_ipv4, is_routable_ipv4, parse_all_a_responses,
-    AppByteTracker, DialTarget, PinnedDnsResolver,
+    copy_split_counted, create_pinned_udp_socket, dial_tcp_with_racing_reserved, extract_http_host,
+    extract_tls_sni, is_public_ipv4, is_routable_ipv4, parse_all_a_responses, AppByteTracker,
+    DialTarget, PinnedDnsResolver,
 };
 use crate::process::{PolicyRouter, ProcessResolver, RoutePolicy};
 use crate::range_split::{handle_http_with_range_split, parse_splittable_http_get};
-use crate::scheduler::{LinkState, Scheduler};
+use crate::scheduler::{ConnGuard, LinkState, Scheduler};
 use crate::telemetry::{LogLevel, TelemetryHub};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, TcpConfig, TcpOptions};
 use std::io;
@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const TUN_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 252);
-const MTU: u16 = 9000;
+const MTU: u16 = 4096;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -152,6 +152,106 @@ impl RouteGuard {
     }
 }
 
+#[cfg(windows)]
+fn cleanup_orphan_qati_routes() -> usize {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        DeleteIpForwardEntry2, FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2,
+        IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    // Locate only interface LUIDs belonging to our QatiVPN adapter so third-party VPN routes
+    // (WireGuard, OpenVPN, etc.) are never touched.
+    let mut qati_luids: Vec<u64> = Vec::new();
+    let mut buf_len: u32 = 32 * 1024;
+    let mut buf = vec![0u8; buf_len as usize];
+    let status = unsafe {
+        let ret = GetAdaptersAddresses(
+            AF_INET as u32,
+            0,
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut buf_len,
+        );
+        if ret == ERROR_BUFFER_OVERFLOW {
+            buf.resize(buf_len as usize, 0);
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                0,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        } else {
+            ret
+        }
+    };
+    if status == 0 && buf_len > 0 {
+        unsafe {
+            let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            while !ptr.is_null() {
+                let aa = &*ptr;
+                if !aa.FriendlyName.is_null() {
+                    let mut len = 0usize;
+                    while *aa.FriendlyName.add(len) != 0 {
+                        len += 1;
+                    }
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(
+                        aa.FriendlyName,
+                        len,
+                    ));
+                    if name.eq_ignore_ascii_case(QATI_TUN_NAME) {
+                        qati_luids.push(aa.Luid.Value);
+                    }
+                }
+                ptr = aa.Next;
+            }
+        }
+    }
+    if qati_luids.is_empty() {
+        return 0;
+    }
+
+    let mut removed = 0usize;
+    unsafe {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table) == 0 && !table.is_null() {
+            let rows = std::slice::from_raw_parts(
+                (*table).Table.as_ptr(),
+                (*table).NumEntries as usize,
+            );
+            for row in rows {
+                if !qati_luids.contains(&row.InterfaceLuid.Value) {
+                    continue;
+                }
+                let prefix_len = row.DestinationPrefix.PrefixLength;
+                let dest = Ipv4Addr::from(
+                    row.DestinationPrefix
+                        .Prefix
+                        .Ipv4
+                        .sin_addr
+                        .S_un
+                        .S_addr
+                        .to_ne_bytes(),
+                );
+                let is_qati_split_route = prefix_len == 1
+                    && (dest == Ipv4Addr::new(0, 0, 0, 0) || dest == Ipv4Addr::new(128, 0, 0, 0));
+                if is_qati_split_route && DeleteIpForwardEntry2(row as *const _) == 0 {
+                    removed += 1;
+                }
+            }
+            FreeMibTable(table as *const _);
+        }
+    }
+    removed
+}
+
+#[cfg(not(windows))]
+fn cleanup_orphan_qati_routes() -> usize {
+    0
+}
+
 pub struct VpnServer;
 
 impl VpnServer {
@@ -161,8 +261,36 @@ impl VpnServer {
         resolver: Arc<ProcessResolver>,
         dns: Arc<PinnedDnsResolver>,
         telemetry: Arc<TelemetryHub>,
-        mut shutdown_rx: watch::Receiver<bool>,
+        shutdown_rx: watch::Receiver<bool>,
     ) -> io::Result<()> {
+        Self::run_with_ready(
+            config_state,
+            scheduler,
+            resolver,
+            dns,
+            telemetry,
+            shutdown_rx,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_with_ready(
+        config_state: Arc<RwLock<QatiConfig>>,
+        scheduler: Arc<Scheduler>,
+        resolver: Arc<ProcessResolver>,
+        dns: Arc<PinnedDnsResolver>,
+        telemetry: Arc<TelemetryHub>,
+        mut shutdown_rx: watch::Receiver<bool>,
+        mut ready_tx: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
+    ) -> io::Result<()> {
+        let cleaned = cleanup_orphan_qati_routes();
+        if cleaned > 0 {
+            telemetry.push_log(
+                LogLevel::Warn,
+                format!("Cleaned {cleaned} stale VPN route(s) from a previous unclean exit"),
+            );
+        }
         let mut tun_cfg = tun::Configuration::default();
         tun_cfg
             .tun_name(QATI_TUN_NAME)
@@ -173,7 +301,15 @@ impl VpnServer {
 
         #[cfg(windows)]
         {
-            let dll = locate_wintun_dll()?;
+            let dll = match locate_wintun_dll() {
+                Ok(d) => d,
+                Err(e) => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+                    }
+                    return Err(e);
+                }
+            };
             tun_cfg.metric(1);
             tun_cfg.platform_config(|p| {
                 p.device_guid(ADAPTER_GUID);
@@ -185,26 +321,49 @@ impl VpnServer {
             });
         }
 
-        let device = tun::create_as_async(&tun_cfg).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("denied") || msg.contains("Access") || msg.contains("privilege") {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("{msg} (Wintun VPN requires Administrator privileges)"),
-                )
-            } else {
-                io::Error::other(msg)
+        let device = match tun::create_as_async(&tun_cfg) {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e.to_string();
+                let mapped = if msg.contains("denied") || msg.contains("Access") || msg.contains("privilege") {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{msg} (Wintun VPN requires Administrator privileges)"),
+                    )
+                } else {
+                    io::Error::other(msg)
+                };
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(io::Error::new(mapped.kind(), mapped.to_string())));
+                }
+                return Err(mapped);
             }
-        })?;
+        };
 
         #[cfg(windows)]
         let _route_guard = {
             use tun::AbstractDeviceExt;
             let luid = device.tun_luid();
-            RouteGuard::install(luid)?
+            match RouteGuard::install(luid) {
+                Ok(rg) => rg,
+                Err(e) => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+                    }
+                    return Err(e);
+                }
+            }
         };
         #[cfg(not(windows))]
-        let _route_guard = RouteGuard::install(0)?;
+        let _route_guard = match RouteGuard::install(0) {
+            Ok(rg) => rg,
+            Err(e) => {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+                }
+                return Err(e);
+            }
+        };
 
         telemetry.push_log(
             LogLevel::Info,
@@ -212,23 +371,46 @@ impl VpnServer {
         );
 
         let mut stack_config = IpStackConfig::default();
-        stack_config
-            .mtu(MTU)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        if let Err(e) = stack_config.mtu(MTU) {
+            let err = io::Error::other(e.to_string());
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+            }
+            return Err(err);
+        }
         let mut tcp = TcpConfig::default();
         tcp.timeout = TCP_IDLE_TIMEOUT;
-        tcp.max_unacked_bytes = 2 * 1024 * 1024;
-        tcp.read_buffer_size = 128 * 1024;
+        tcp.max_unacked_bytes = 4 * 1024 * 1024;
+        tcp.read_buffer_size = 4 * 1024 * 1024;
+        // Fast local Wintun RTO (60ms base; <1ms kernel RTT) so any dropped local packet
+        // recovers ~4x faster instead of waiting 250ms.
+        tcp.rto = Duration::from_millis(60);
+        tcp.max_retransmit_count = 10;
         tcp.options = Some(vec![TcpOptions::MaximumSegmentSize(MTU - 40)]);
         stack_config.with_tcp_config(tcp);
         stack_config.udp_timeout(UDP_IDLE_TIMEOUT);
 
+        #[cfg(windows)]
+        let mut stack = match device.split() {
+            Ok((writer, reader)) => IpStack::new_split(stack_config, reader, writer),
+            Err(e) => {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+                }
+                return Err(e);
+            }
+        };
+        #[cfg(not(windows))]
         let mut stack = IpStack::new(stack_config, device);
+
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(Ok(()));
+        }
 
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         telemetry.push_log(LogLevel::Info, "Shutting down Wintun VPN and cleaning routes");
                         break;
                     }
@@ -298,7 +480,7 @@ async fn handle_vpn_tcp(
     }
 
     let (output_mode, whitelist, sticky_ports, race_delay, connect_timeout, experimental) = {
-        let g = config_state.read().expect("config lock");
+        let g = config_state.read().unwrap_or_else(|e| e.into_inner());
         (
             g.output_mode,
             g.whitelist.clone(),
@@ -344,12 +526,44 @@ async fn handle_vpn_tcp(
 
     let mut initial_buf = Vec::new();
     if need_http_split || need_http_exp || need_https_sniff {
-        let mut buf = vec![0u8; 4096];
-        if let Ok(Ok(n)) = timeout(Duration::from_millis(120), flow.read(&mut buf)).await {
-            if n == 0 {
-                return;
+        // Loop-read up to 8 KiB within a short deadline so split HTTP headers and
+        // Post-Quantum TLS 1.3 ClientHellos (X25519MLKEM768 ~1600+ B) are captured intact.
+        let mut buf = [0u8; 4096];
+        let total_deadline = tokio::time::Instant::now() + Duration::from_millis(90);
+        while initial_buf.len() < 8192 {
+            let step_wait = if initial_buf.is_empty() {
+                total_deadline.saturating_duration_since(tokio::time::Instant::now())
+            } else {
+                total_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_millis(25))
+            };
+            if step_wait.is_zero() {
+                break;
             }
-            initial_buf.extend_from_slice(&buf[..n]);
+            match timeout(step_wait, flow.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    if initial_buf.is_empty() {
+                        return;
+                    }
+                    break;
+                }
+                Ok(Ok(n)) => {
+                    initial_buf.extend_from_slice(&buf[..n]);
+                    if dst_port == 80 && initial_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    if dst_port == 443 && initial_buf.len() >= 5 && initial_buf[0] == 0x16 {
+                        let rec_len = u16::from_be_bytes([initial_buf[3], initial_buf[4]]) as usize;
+                        if initial_buf.len() >= 5 + rec_len {
+                            break;
+                        }
+                    } else if dst_port == 443 && !initial_buf.is_empty() && initial_buf[0] != 0x16 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
         }
     }
 
@@ -387,7 +601,8 @@ async fn handle_vpn_tcp(
     };
 
     let (candidates, dial_guard) = scheduler.select_candidates_reserved(policy);
-    match dial_tcp_with_racing(
+    let reserved_ptr = dial_guard.as_ref().map(|g| g.link().clone());
+    match dial_tcp_with_racing_reserved(
         &DialTarget::Addr(dst),
         candidates,
         &scheduler,
@@ -397,10 +612,21 @@ async fn handle_vpn_tcp(
         Some(&dns),
         experimental.use_parallel_dns_race(),
         experimental.use_cdn_edge_scoring(),
+        reserved_ptr.as_ref(),
     )
     .await
     {
         Ok((mut remote, link)) => {
+            // Release reservation early if racing picked a different adapter.
+            let dial_guard = if dial_guard
+                .as_ref()
+                .is_some_and(|g| Arc::ptr_eq(g.link(), &link))
+            {
+                dial_guard
+            } else {
+                drop(dial_guard);
+                None
+            };
             let edge_fb = if experimental.use_cdn_edge_scoring() {
                 remote.peer_addr().ok().and_then(|a| match a {
                     SocketAddr::V4(v4) => Some((dns.clone(), *v4.ip())),
@@ -416,7 +642,9 @@ async fn handle_vpn_tcp(
                         match remote.write_all(part1).await {
                             Ok(()) => {
                                 let _ = remote.flush().await;
-                                tokio::time::sleep(Duration::from_millis(1)).await;
+                                // TCP_NODELAY is already enabled; yield without incurring Windows'
+                                // 15.6 ms timer sleep granularity per TLS handshake.
+                                tokio::task::yield_now().await;
                                 remote.write_all(part2).await
                             }
                             Err(e) => Err(e),
@@ -450,14 +678,14 @@ async fn handle_vpn_tcp(
                 adapter_name.clone(),
                 0,
             );
-            let tracker = AppByteTracker {
-                telemetry: telemetry.clone(),
-                process_name: proc_name.clone(),
-                adapter_name: adapter_name.clone(),
-            };
-            let res = copy_bidirectional_counted(
-                flow,
-                remote,
+            let tracker = AppByteTracker::new(&telemetry, &proc_name, &adapter_name);
+            let (lr, lw) = flow.into_split();
+            let (rr, rw) = remote.into_split();
+            let res = copy_split_counted(
+                lr,
+                lw,
+                rr,
+                rw,
                 link,
                 dial_guard,
                 Some(tracker),
@@ -477,7 +705,6 @@ async fn handle_vpn_tcp(
             }
         }
         Err(e) => {
-            drop(dial_guard);
             telemetry.push_log(
                 LogLevel::Warn,
                 format!("TCP dial failed ({proc_name} -> {dst}): {e}"),
@@ -497,20 +724,29 @@ async fn handle_vpn_udp(
     if !is_routable_ipv4(dst.ip()) {
         return;
     }
-    let src = flow.local_addr();
-    let proc_info = match src {
-        SocketAddr::V4(v4) => resolver.lookup_udp(*v4.ip(), v4.port()),
-        SocketAddr::V6(_) => None,
-    };
-
-    let (output_mode, whitelist, sticky_ports, force_ipv4_dns) = {
-        let g = config_state.read().expect("config lock");
+    let (output_mode, whitelist, sticky_ports, force_ipv4_dns, block_quic_udp443) = {
+        let g = config_state.read().unwrap_or_else(|e| e.into_inner());
         (
             g.output_mode,
             g.whitelist.clone(),
             g.sticky_ports.clone(),
             g.force_ipv4_dns,
+            g.block_quic_udp443,
         )
+    };
+
+    // Fast-path QUIC/HTTP3 drop in Global mode before touching Win32 UDP tables.
+    if block_quic_udp443
+        && dst.port() == 443
+        && output_mode == crate::config::OutputMode::VpnGlobal
+    {
+        return;
+    }
+
+    let src = flow.local_addr();
+    let proc_info = match src {
+        SocketAddr::V4(v4) => resolver.lookup_udp(*v4.ip(), v4.port()),
+        SocketAddr::V6(_) => None,
     };
 
     let policy = PolicyRouter::decide(
@@ -521,6 +757,9 @@ async fn handle_vpn_udp(
         dst.port(),
     );
     if policy == RoutePolicy::DropLoop {
+        return;
+    }
+    if block_quic_udp443 && dst.port() == 443 && policy == RoutePolicy::Combine {
         return;
     }
 
@@ -535,39 +774,61 @@ async fn handle_vpn_udp(
     };
 
     telemetry.record_policy(policy);
-    let (mut lr, mut lw) = tokio::io::split(flow);
-    let mut up_buf = vec![0u8; 65535];
     let mut total_bytes = 0u64;
     let mut last_adapter_name = link.info.friendly_name.clone();
 
     if dst.port() == 53 {
+        // Concurrent DNS query dispatch so one slow upstream query never head-of-line blocks
+        // other queries sharing the same local UDP socket.
+        let (mut lr, mut lw) = tokio::io::split(flow);
+        let (resp_tx, mut resp_rx) =
+            tokio::sync::mpsc::channel::<(Vec<u8>, Arc<LinkState>, u64)>(32);
+        let mut up_buf = [0u8; 4096];
+        let idle = tokio::time::sleep(DNS_IDLE_TIMEOUT);
+        tokio::pin!(idle);
+        let cands_arc = Arc::new(candidates);
+
         loop {
-            match timeout(DNS_IDLE_TIMEOUT, lr.read(&mut up_buf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => {
-                    if force_ipv4_dns {
-                        if let Some(empty_aaaa) = synthesize_empty_aaaa_reply(&up_buf[..n]) {
-                            let _ = lw.write_all(&empty_aaaa).await;
-                            continue;
+            tokio::select! {
+                _ = &mut idle => break,
+                r = lr.read(&mut up_buf) => {
+                    match r {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            idle.as_mut().reset(tokio::time::Instant::now() + DNS_IDLE_TIMEOUT);
+                            if force_ipv4_dns {
+                                if let Some(empty_aaaa) = synthesize_empty_aaaa_reply(&up_buf[..n]) {
+                                    let _ = lw.write(&empty_aaaa).await;
+                                    continue;
+                                }
+                            }
+                            let q = up_buf[..n].to_vec();
+                            let cands = cands_arc.clone();
+                            let tx = resp_tx.clone();
+                            tokio::spawn(async move {
+                                if let Some((resp, used_link)) = forward_dns_query_resilient(
+                                    &q,
+                                    dst,
+                                    &cands,
+                                    Duration::from_millis(600),
+                                )
+                                .await
+                                {
+                                    let _ = tx.send((resp, used_link, q.len() as u64)).await;
+                                }
+                            });
                         }
                     }
-                    if let Some((resp, used_link)) = forward_dns_query_resilient(
-                        &up_buf[..n],
-                        dst,
-                        &candidates,
-                        Duration::from_millis(600),
-                    )
-                    .await
-                    {
-                        last_adapter_name = used_link.info.friendly_name.clone();
-                        let s64 = n as u64;
-                        let r64 = resp.len() as u64;
-                        used_link.add_tx_bytes(s64);
-                        used_link.add_rx_bytes(r64);
-                        total_bytes += s64 + r64;
-                        if lw.write_all(&resp).await.is_err() {
-                            break;
-                        }
+                }
+                Some((resp, used_link, qlen)) = resp_rx.recv() => {
+                    idle.as_mut().reset(tokio::time::Instant::now() + DNS_IDLE_TIMEOUT);
+                    last_adapter_name = used_link.info.friendly_name.clone();
+                    let r64 = resp.len() as u64;
+                    used_link.add_tx_bytes(qlen);
+                    used_link.add_rx_bytes(r64);
+                    total_bytes += qlen + r64;
+                    if lw.write(&resp).await.is_err() {
+                        break;
                     }
                 }
             }
@@ -579,32 +840,53 @@ async fn handle_vpn_udp(
         if wan_sock.connect(dst).await.is_err() {
             return;
         }
-        let mut down_buf = vec![0u8; 65535];
+        // Track non-DNS UDP flows (QUIC / HTTP3 / games) so heavy UDP downloads are
+        // visible to the scheduler & Auto-Behavioral Engine.
+        let udp_guard = ConnGuard::acquire(link.clone());
+        let app_counter = telemetry.register_app_counter(&proc_name, &link.info.friendly_name);
+        let mut flow = flow;
+        let mut up_buf = vec![0u8; 8192];
+        let mut down_buf = vec![0u8; 8192];
+        let idle = tokio::time::sleep(UDP_IDLE_TIMEOUT);
+        tokio::pin!(idle);
 
         loop {
             tokio::select! {
-                r = timeout(UDP_IDLE_TIMEOUT, lr.read(&mut up_buf)) => {
+                _ = &mut idle => break,
+                r = flow.read(&mut up_buf) => {
                     match r {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                        Ok(Ok(n)) => {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            idle.as_mut().reset(tokio::time::Instant::now() + UDP_IDLE_TIMEOUT);
                             if let Ok(sent) = wan_sock.send(&up_buf[..n]).await {
                                 let s64 = sent as u64;
                                 total_bytes += s64;
                                 link.add_tx_bytes(s64);
+                                app_counter.add_tx(s64);
+                                if total_bytes >= 64 * 1024 {
+                                    udp_guard.mark_bulk();
+                                }
                             }
                         }
                     }
                 }
-                r = timeout(UDP_IDLE_TIMEOUT, wan_sock.recv(&mut down_buf)) => {
+                r = wan_sock.recv(&mut down_buf) => {
                     match r {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                        Ok(Ok(n)) => {
-                            if lw.write_all(&down_buf[..n]).await.is_err() {
+                        Ok(0) => break,
+                        Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock) => continue,
+                        Err(_) => break,
+                        Ok(n) => {
+                            idle.as_mut().reset(tokio::time::Instant::now() + UDP_IDLE_TIMEOUT);
+                            if flow.write(&down_buf[..n]).await.is_err() {
                                 break;
                             }
                             let n64 = n as u64;
                             total_bytes += n64;
                             link.add_rx_bytes(n64);
+                            app_counter.add_rx(n64);
+                            if total_bytes >= 64 * 1024 {
+                                udp_guard.mark_bulk();
+                            }
                         }
                     }
                 }
@@ -641,7 +923,9 @@ fn find_tls_sni_midpoint(buf: &[u8]) -> Option<usize> {
     if buf.len() < 48 || buf[5] != 0x01 {
         return None;
     }
-    let hs = &buf[5..];
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    let rec_end = (5 + rec_len).min(buf.len());
+    let hs = &buf[5..rec_end];
     let mut pos = 4 + 2 + 32; // handshake header + version + random
     if pos >= hs.len() {
         return None;
@@ -693,31 +977,49 @@ fn find_tls_sni_midpoint(buf: &[u8]) -> Option<usize> {
     None
 }
 
+fn is_known_dns_sinkhole(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    (o[0] == 10 && o[1] == 10 && o[2] == 34) || ip.is_unspecified() || ip.is_loopback()
+}
+
 async fn query_udp_dns_once(
     link: Arc<LinkState>,
     query: &[u8],
     txid: u16,
     target: SocketAddr,
     wait_dur: Duration,
+    allow_private_lan: bool,
 ) -> Option<(Vec<u8>, Arc<LinkState>)> {
     let sock = create_pinned_udp_socket(&link.info).ok()?;
     sock.send_to(query, target).await.ok()?;
     let mut buf = [0u8; 4096];
-    let (n, _) = timeout(wait_dur, sock.recv_from(&mut buf)).await.ok()?.ok()?;
-    let resp = buf[..n].to_vec();
-    if resp.len() < 12 || u16::from_be_bytes([resp[0], resp[1]]) != txid {
-        return None;
+    let deadline = tokio::time::Instant::now() + wait_dur;
+    while let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        let Ok(Ok((n, _))) = timeout(rem, sock.recv_from(&mut buf)).await else {
+            break;
+        };
+        if n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+            continue;
+        }
+        let resp = buf[..n].to_vec();
+        let a_ips = parse_all_a_responses(&resp, txid);
+        if !a_ips.is_empty() {
+            // Forged DPI sinkhole reply (e.g. 10.10.34.x, 0.0.0.0, 127.0.0.1) arrives fast on
+            // Iranian networks; keep listening on this socket until `deadline` for the real reply!
+            if a_ips.iter().all(|ip| is_known_dns_sinkhole(*ip)) {
+                continue;
+            }
+            if !allow_private_lan && a_ips.iter().all(|ip| !is_public_ipv4(*ip)) {
+                continue;
+            }
+        }
+        return Some((resp, link));
     }
-    let a_ips = parse_all_a_responses(&resp, txid);
-    // Reject DNS responses poisoned with only private/filter sinkhole IPs (e.g. 10.10.34.x).
-    if !a_ips.is_empty() && a_ips.iter().all(|ip| !is_public_ipv4(*ip)) {
-        return None;
-    }
-    Some((resp, link))
+    None
 }
 
-/// Forwards a DNS query with automatic failover across adapters and alternate public resolvers
-/// if the primary path times out or returns poisoned private-IP answers.
+/// Forwards a DNS query with automatic failover across adapters and alternate resolvers
+/// if the primary path times out or returns poisoned sinkhole answers.
 pub async fn forward_dns_query_resilient(
     query: &[u8],
     dst: SocketAddr,
@@ -730,20 +1032,22 @@ pub async fn forward_dns_query_resilient(
     let txid = u16::from_be_bytes([query[0], query[1]]);
 
     if let Some(ok) =
-        query_udp_dns_once(candidates[0].clone(), query, txid, dst, timeout_primary).await
+        query_udp_dns_once(candidates[0].clone(), query, txid, dst, timeout_primary, false).await
     {
         return Some(ok);
     }
 
-    let alt_dst = match dst {
-        SocketAddr::V4(v4) if *v4.ip() == Ipv4Addr::new(1, 1, 1, 1) => {
-            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), dst.port())))
+    let mut alt_dsts: Vec<SocketAddr> = Vec::new();
+    for fallback_ip in [
+        Ipv4Addr::new(1, 1, 1, 1),
+        Ipv4Addr::new(8, 8, 8, 8),
+        Ipv4Addr::new(9, 9, 9, 9),
+    ] {
+        let fb = SocketAddr::V4(SocketAddrV4::new(fallback_ip, dst.port()));
+        if fb != dst {
+            alt_dsts.push(fb);
         }
-        SocketAddr::V4(v4) if *v4.ip() == Ipv4Addr::new(8, 8, 8, 8) => {
-            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), dst.port())))
-        }
-        _ => None,
-    };
+    }
 
     let mut set = JoinSet::new();
     let q_arc: Arc<[u8]> = Arc::from(query);
@@ -752,13 +1056,29 @@ pub async fn forward_dns_query_resilient(
     for link in candidates.iter().skip(1) {
         let q = q_arc.clone();
         let l = link.clone();
-        set.spawn(async move { query_udp_dns_once(l, &q, txid, dst, race_timeout).await });
+        set.spawn(async move { query_udp_dns_once(l, &q, txid, dst, race_timeout, false).await });
     }
-    if let Some(alt) = alt_dst {
+    for &alt in &alt_dsts {
         for link in candidates {
             let q = q_arc.clone();
             let l = link.clone();
-            set.spawn(async move { query_udp_dns_once(l, &q, txid, alt, race_timeout).await });
+            set.spawn(
+                async move { query_udp_dns_once(l, &q, txid, alt, race_timeout, false).await },
+            );
+        }
+    }
+    // Race each adapter's own ISP/router DNS server too (some ISPs block UDP/53 to public resolvers
+    // while answering on router/carrier DNS). Sinkhole answers are still filtered inside `query_udp_dns_once`.
+    for link in candidates {
+        if let Some(&adapter_dns) = link.info.dns_servers.first() {
+            let carrier_dst = SocketAddr::V4(SocketAddrV4::new(adapter_dns, 53));
+            if carrier_dst != dst && !alt_dsts.contains(&carrier_dst) {
+                let q = q_arc.clone();
+                let l = link.clone();
+                set.spawn(async move {
+                    query_udp_dns_once(l, &q, txid, carrier_dst, race_timeout, false).await
+                });
+            }
         }
     }
 
@@ -768,7 +1088,18 @@ pub async fn forward_dns_query_resilient(
             return Some(hit);
         }
     }
-    None
+
+    // Last resort for legitimate LAN/intranet hostnames (e.g. router.local -> 192.168.1.1):
+    // accept non-sinkhole private A records from the original resolver.
+    query_udp_dns_once(
+        candidates[0].clone(),
+        query,
+        txid,
+        dst,
+        Duration::from_millis(500),
+        true,
+    )
+    .await
 }
 
 /// If `query` is a standard DNS AAAA (type 28, class IN) query with QDCOUNT == 1,
@@ -975,5 +1306,338 @@ mod tests {
             used_link.info.friendly_name,
             candidates[0].info.friendly_name
         );
+    }
+
+    fn ipv4_checksum(hdr: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        for chunk in hdr.chunks(2) {
+            let v = if chunk.len() == 2 {
+                u16::from_be_bytes([chunk[0], chunk[1]]) as u32
+            } else {
+                (chunk[0] as u32) << 8
+            };
+            sum += v;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp_and_payload: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        for b in [src.octets(), dst.octets()] {
+            sum += u16::from_be_bytes([b[0], b[1]]) as u32;
+            sum += u16::from_be_bytes([b[2], b[3]]) as u32;
+        }
+        sum += 6u32; // TCP proto
+        sum += tcp_and_payload.len() as u32;
+        for chunk in tcp_and_payload.chunks(2) {
+            let v = if chunk.len() == 2 {
+                u16::from_be_bytes([chunk[0], chunk[1]]) as u32
+            } else {
+                (chunk[0] as u32) << 8
+            };
+            sum += v;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn build_tcp_ip_packet(
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        options: &[u8],
+    ) -> Vec<u8> {
+        let padded_opt_len = (options.len() + 3) & !3;
+        let tcp_hdr_len = 20 + padded_opt_len;
+        let total_len = 20 + tcp_hdr_len;
+        let mut pkt = vec![0u8; total_len];
+
+        // IPv4 header
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[6] = 0x40; // DF
+        pkt[8] = 64; // TTL
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        let ip_csum = ipv4_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        // TCP header
+        let t = &mut pkt[20..];
+        t[0..2].copy_from_slice(&src_port.to_be_bytes());
+        t[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        t[4..8].copy_from_slice(&seq.to_be_bytes());
+        t[8..12].copy_from_slice(&ack.to_be_bytes());
+        t[12] = ((tcp_hdr_len / 4) as u8) << 4;
+        t[13] = flags;
+        t[14..16].copy_from_slice(&window.to_be_bytes());
+        if !options.is_empty() {
+            t[20..20 + options.len()].copy_from_slice(options);
+        }
+        let t_csum = tcp_checksum(src, dst, t);
+        t[16..18].copy_from_slice(&t_csum.to_be_bytes());
+        pkt
+    }
+
+    async fn read_ipv4_packet<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
+        let mut hdr = [0u8; 20];
+        r.read_exact(&mut hdr).await?;
+        let total_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let mut pkt = vec![0u8; total_len];
+        pkt[..20].copy_from_slice(&hdr);
+        if total_len > 20 {
+            r.read_exact(&mut pkt[20..]).await?;
+        }
+        Ok(pkt)
+    }
+
+    fn tcp_has_window_scale(pkt: &[u8]) -> Option<u8> {
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        let tcp_off = ((pkt[ihl + 12] >> 4) as usize) * 4;
+        let opts = &pkt[ihl + 20..ihl + tcp_off];
+        let mut i = 0usize;
+        while i < opts.len() {
+            match opts[i] {
+                0 => break,
+                1 => i += 1,
+                3 if i + 2 < opts.len() && opts[i + 1] == 3 => return Some(opts[i + 2]),
+                _ => {
+                    if i + 1 >= opts.len() || opts[i + 1] < 2 {
+                        break;
+                    }
+                    i += opts[i + 1] as usize;
+                }
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn vpn_ipstack_window_scaling_and_high_throughput() {
+        const TOTAL_BYTES: usize = 16 * 1024 * 1024;
+        let (mut app_tun, stack_tun) = tokio::io::duplex(4 * 1024 * 1024);
+
+        let mut stack_cfg = IpStackConfig::default();
+        stack_cfg.mtu(MTU).unwrap();
+        let mut tcp = TcpConfig::default();
+        tcp.max_unacked_bytes = 4 * 1024 * 1024;
+        tcp.read_buffer_size = 4 * 1024 * 1024;
+        tcp.rto = Duration::from_millis(250);
+        tcp.max_retransmit_count = 8;
+        tcp.options = Some(vec![TcpOptions::MaximumSegmentSize(MTU - 40)]);
+        stack_cfg.with_tcp_config(tcp);
+
+        let mut stack = IpStack::new(stack_cfg, stack_tun);
+
+        let client_ip = Ipv4Addr::new(198, 18, 0, 1);
+        let server_ip = Ipv4Addr::new(1, 2, 3, 4);
+        let client_port = 40001u16;
+        let server_port = 443u16;
+        let client_isn = 0x1000_0000u32;
+
+        // SYN with MSS=4056 + WindowScale(8)
+        let mss_u16 = (MTU - 40).to_be_bytes();
+        let syn_opts = [2u8, 4, mss_u16[0], mss_u16[1], 3, 3, 8, 1];
+        let syn = build_tcp_ip_packet(
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            client_isn,
+            0,
+            0x02,
+            65535,
+            &syn_opts,
+        );
+        app_tun.write_all(&syn).await.unwrap();
+
+        let IpStackStream::Tcp(mut flow) = stack.accept().await.unwrap() else {
+            panic!("expected tcp stream");
+        };
+
+        // Verify SYN-ACK includes RFC 7323 WindowScale
+        let syn_ack = read_ipv4_packet(&mut app_tun).await.unwrap();
+        let ws = tcp_has_window_scale(&syn_ack);
+        assert!(ws.is_some(), "SYN-ACK must negotiate RFC 7323 WindowScale");
+        let server_isn = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+
+        // Complete 3-way handshake with scaled window = 16384 << 8 = 4 MB
+        let ack_hs = build_tcp_ip_packet(
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            client_isn + 1,
+            server_isn + 1,
+            0x10,
+            16384,
+            &[],
+        );
+        app_tun.write_all(&ack_hs).await.unwrap();
+
+        let payload: Vec<u8> = (0..TOTAL_BYTES).map(|i| ((i * 17) & 0xFF) as u8).collect();
+        let payload_expected = payload.clone();
+
+        let start = std::time::Instant::now();
+        let sender_task = tokio::spawn(async move {
+            flow.write_all(&payload).await.unwrap();
+            flow
+        });
+
+        let mut received = vec![0u8; TOTAL_BYTES];
+        let mut recvd = 0usize;
+        let mut last_acked = 0usize;
+        while recvd < TOTAL_BYTES {
+            let pkt = read_ipv4_packet(&mut app_tun).await.unwrap();
+            let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+            let tcp_off = ((pkt[ihl + 12] >> 4) as usize) * 4;
+            let data = &pkt[ihl + tcp_off..];
+            if data.is_empty() {
+                continue;
+            }
+            let pkt_seq = u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+            let rel = pkt_seq.wrapping_sub(server_isn + 1) as usize;
+            if rel + data.len() <= TOTAL_BYTES && rel == recvd {
+                received[rel..rel + data.len()].copy_from_slice(data);
+                recvd += data.len();
+            }
+            if recvd - last_acked >= 128 * 1024 || recvd == TOTAL_BYTES {
+                let ack_pkt = build_tcp_ip_packet(
+                    client_ip,
+                    client_port,
+                    server_ip,
+                    server_port,
+                    client_isn + 1,
+                    server_isn + 1 + recvd as u32,
+                    0x10,
+                    16384,
+                    &[],
+                );
+                app_tun.write_all(&ack_pkt).await.unwrap();
+                last_acked = recvd;
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let _flow = sender_task.await.unwrap();
+        assert_eq!(received, payload_expected);
+        let mb_s = (TOTAL_BYTES as f64 / (1024.0 * 1024.0)) / elapsed.max(0.0001);
+        println!("Simulated ipstack 16 MB WindowScale throughput: {mb_s:.1} MB/s ({elapsed:.3}s)");
+        assert!(mb_s > 15.0, "expected >15 MB/s with RFC 7323 window scaling, got {mb_s:.1} MB/s");
+    }
+
+    #[tokio::test]
+    async fn vpn_ipstack_rto_recovers_dropped_packet_without_stalling() {
+        const TOTAL_BYTES: usize = 512 * 1024;
+        let (mut app_tun, stack_tun) = tokio::io::duplex(2 * 1024 * 1024);
+
+        let mut stack_cfg = IpStackConfig::default();
+        stack_cfg.mtu(MTU).unwrap();
+        let mut tcp = TcpConfig::default();
+        tcp.max_unacked_bytes = 4 * 1024 * 1024;
+        tcp.read_buffer_size = 4 * 1024 * 1024;
+        tcp.rto = Duration::from_millis(250);
+        tcp.max_retransmit_count = 8;
+        tcp.options = Some(vec![TcpOptions::MaximumSegmentSize(MTU - 40)]);
+        stack_cfg.with_tcp_config(tcp);
+
+        let mut stack = IpStack::new(stack_cfg, stack_tun);
+
+        let client_ip = Ipv4Addr::new(198, 18, 0, 1);
+        let server_ip = Ipv4Addr::new(1, 2, 3, 5);
+        let client_port = 40002u16;
+        let server_port = 443u16;
+        let client_isn = 0x2000_0000u32;
+
+        let syn = build_tcp_ip_packet(
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            client_isn,
+            0,
+            0x02,
+            65535,
+            &[3, 3, 8, 1],
+        );
+        app_tun.write_all(&syn).await.unwrap();
+
+        let IpStackStream::Tcp(mut flow) = stack.accept().await.unwrap() else {
+            panic!("expected tcp stream");
+        };
+        let syn_ack = read_ipv4_packet(&mut app_tun).await.unwrap();
+        let server_isn = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+
+        let ack_hs = build_tcp_ip_packet(
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            client_isn + 1,
+            server_isn + 1,
+            0x10,
+            16384,
+            &[],
+        );
+        app_tun.write_all(&ack_hs).await.unwrap();
+
+        let payload: Vec<u8> = (0..TOTAL_BYTES).map(|i| ((i * 13) & 0xFF) as u8).collect();
+        let payload_expected = payload.clone();
+        let sender_task = tokio::spawn(async move {
+            flow.write_all(&payload).await.unwrap();
+            flow
+        });
+
+        let mut buf_map = std::collections::BTreeMap::<usize, Vec<u8>>::new();
+        let mut dropped_once = false;
+        let mut contiguous = 0usize;
+
+        while contiguous < TOTAL_BYTES {
+            let pkt = tokio::time::timeout(Duration::from_secs(4), read_ipv4_packet(&mut app_tun))
+                .await
+                .expect("timed out waiting for RTO recovery — stalled!")
+                .unwrap();
+            let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+            let tcp_off = ((pkt[ihl + 12] >> 4) as usize) * 4;
+            let data = &pkt[ihl + tcp_off..];
+            if data.is_empty() {
+                continue;
+            }
+            let pkt_seq = u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+            let rel = pkt_seq.wrapping_sub(server_isn + 1) as usize;
+
+            // Intentionally drop packet #3 once and do NOT ACK anything past it, proving the
+            // 200ms RTO timer retransmits it cleanly without needing a client dup-ACK!
+            if !dropped_once && rel > 8000 {
+                dropped_once = true;
+                continue;
+            }
+
+            buf_map.entry(rel).or_insert_with(|| data.to_vec());
+            while let Some(seg) = buf_map.get(&contiguous) {
+                contiguous += seg.len();
+            }
+        }
+
+        assert!(dropped_once);
+        let mut reassembled = Vec::with_capacity(TOTAL_BYTES);
+        let mut cur = 0usize;
+        while cur < TOTAL_BYTES {
+            let seg = buf_map.get(&cur).unwrap();
+            reassembled.extend_from_slice(seg);
+            cur += seg.len();
+        }
+        let _flow = sender_task.await.unwrap();
+        assert_eq!(reassembled, payload_expected);
     }
 }

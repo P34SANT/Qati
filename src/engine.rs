@@ -4,17 +4,21 @@ use crate::egress::{probe_adapter_conga, PinnedDnsResolver};
 use crate::process::{list_running_processes, ProcessResolver, RunningProcess};
 use crate::proxy::ProxyServer;
 use crate::scheduler::Scheduler;
-use crate::sysproxy::SysProxyGuard;
+use crate::sysproxy::{cleanup_orphan_sysproxy, SysProxyGuard};
 use crate::telemetry::{LogLevel, TelemetryHub, TelemetrySnapshot};
 use crate::vpn::VpnServer;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum EngineCommand {
     Start,
+    StartReady(oneshot::Sender<io::Result<Option<SocketAddr>>>),
     Stop,
     RefreshAdapters,
     TestAdapters,
@@ -23,6 +27,7 @@ pub enum EngineCommand {
     SetAccent(AccentColor),
     SetExperimental(ExperimentalConfig),
     SetForceIpv4Dns(bool),
+    SetBlockQuicUdp443(bool),
     SetAdapterEnabled { name: String, enabled: bool },
     SetAdapterWeight { name: String, weight: u32 },
     SetAdapterPrimary { name: String },
@@ -44,7 +49,7 @@ impl Drop for ManagedRuntime {
     fn drop(&mut self) {
         if let Some(rt) = self.0.take() {
             if tokio::runtime::Handle::try_current().is_ok() {
-                std::thread::spawn(move || rt.shutdown_background());
+                std::thread::spawn(move || rt.shutdown_timeout(Duration::from_millis(1500)));
             } else {
                 drop(rt);
             }
@@ -56,6 +61,8 @@ impl Drop for ManagedRuntime {
 pub struct EngineHandle {
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     config: Arc<RwLock<QatiConfig>>,
+    config_version: Arc<AtomicU64>,
+    actual_proxy_addr: Arc<RwLock<Option<SocketAddr>>>,
     scheduler: Arc<Scheduler>,
     dns: Arc<PinnedDnsResolver>,
     telemetry: Arc<TelemetryHub>,
@@ -73,11 +80,25 @@ impl EngineHandle {
 
     pub fn spawn_with_config(initial_cfg: QatiConfig, persist: bool) -> Self {
         let config = Arc::new(RwLock::new(initial_cfg.clone()));
+        let config_version = Arc::new(AtomicU64::new(1));
+        let actual_proxy_addr = Arc::new(RwLock::new(None));
         let scheduler = Scheduler::new(initial_cfg.scheduler_mode);
         let telemetry = TelemetryHub::new();
+        if persist {
+            if let Some(dir) = QatiConfig::config_path().parent() {
+                telemetry.enable_file_log(dir.join("qati-last.log"));
+            }
+        }
         let resolver = Arc::new(ProcessResolver::new());
         let dns = PinnedDnsResolver::new();
         let elevated = is_elevated();
+
+        if cleanup_orphan_sysproxy() {
+            telemetry.push_log(
+                LogLevel::Warn,
+                "Restored orphaned Windows System Proxy settings from previous unclean exit",
+            );
+        }
 
         let adapters = discover_adapters();
         scheduler.sync_adapters(&adapters, &initial_cfg.adapter_prefs);
@@ -102,6 +123,8 @@ impl EngineHandle {
             .expect("failed to build Tokio runtime");
 
         let cfg_clone = config.clone();
+        let cfg_ver_clone = config_version.clone();
+        let proxy_addr_clone = actual_proxy_addr.clone();
         let sched_clone = scheduler.clone();
         let dns_clone = dns.clone();
         let tel_clone = telemetry.clone();
@@ -113,6 +136,8 @@ impl EngineHandle {
             run_orchestrator(
                 cmd_rx,
                 cfg_clone,
+                cfg_ver_clone,
+                proxy_addr_clone,
                 sched_clone,
                 resolver,
                 dns_clone,
@@ -129,6 +154,8 @@ impl EngineHandle {
         Self {
             cmd_tx,
             config,
+            config_version,
+            actual_proxy_addr,
             scheduler,
             dns,
             telemetry,
@@ -152,6 +179,29 @@ impl EngineHandle {
         self.telemetry.clone()
     }
 
+    pub fn config_version(&self) -> u64 {
+        self.config_version.load(Relaxed)
+    }
+
+    pub fn actual_proxy_addr(&self) -> Option<SocketAddr> {
+        self.actual_proxy_addr.read().ok().and_then(|g| *g)
+    }
+
+    /// Reads the hot-path dial parameters without cloning the full `QatiConfig` HashMap/Vecs.
+    pub fn dial_params(&self) -> (Duration, Duration, bool, bool) {
+        self.config
+            .read()
+            .map(|g| {
+                (
+                    Duration::from_millis(g.race_delay_ms),
+                    Duration::from_millis(g.connect_timeout_ms),
+                    g.experimental.use_parallel_dns_race(),
+                    g.experimental.use_cdn_edge_scoring(),
+                )
+            })
+            .unwrap_or((Duration::from_millis(300), Duration::from_secs(4), false, false))
+    }
+
     pub fn send(&self, cmd: EngineCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
@@ -169,6 +219,12 @@ impl EngineHandle {
     }
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
+        self.snapshot_ui(true)
+    }
+
+    /// Lightweight UI snapshot that skips cloning 100 flows + 200 log entries when the
+    /// user is not viewing the Activity & Logs tab.
+    pub fn snapshot_ui(&self, include_activity: bool) -> TelemetrySnapshot {
         let (
             adapters,
             total_rx_bps,
@@ -182,6 +238,7 @@ impl EngineHandle {
         ) = self.scheduler.snapshot_adapters();
 
         let (combined_flows, bypassed_flows) = self.telemetry.flow_counts();
+        let bottleneck_status = self.scheduler.autopilot().diagnosis();
 
         TelemetrySnapshot {
             running: self.running.load(Relaxed),
@@ -189,6 +246,7 @@ impl EngineHandle {
             proxy_active: self.proxy_active.load(Relaxed),
             is_elevated: self.is_elevated,
             status_message: self.telemetry.status(),
+            bottleneck_status,
             total_rx_bps,
             total_tx_bps,
             total_peak_rx_bps,
@@ -201,8 +259,16 @@ impl EngineHandle {
             bypassed_flows,
             adapters,
             app_speeds: self.telemetry.app_speeds(),
-            recent_flows: self.telemetry.recent_flows(),
-            logs: self.telemetry.logs(),
+            recent_flows: if include_activity {
+                self.telemetry.recent_flows_limited(45)
+            } else {
+                Vec::new()
+            },
+            logs: if include_activity {
+                self.telemetry.logs_limited(60)
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -213,11 +279,11 @@ impl EngineHandle {
                 if let Some(rt) = managed.0.take() {
                     if tokio::runtime::Handle::try_current().is_ok() {
                         let _ = std::thread::spawn(move || {
-                            rt.shutdown_timeout(Duration::from_secs(2));
+                            rt.shutdown_timeout(Duration::from_millis(2500));
                         })
                         .join();
                     } else {
-                        rt.shutdown_timeout(Duration::from_secs(2));
+                        rt.shutdown_timeout(Duration::from_millis(2500));
                     }
                 }
             }
@@ -232,19 +298,32 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    async fn stop(mut self, telemetry: &TelemetryHub) {
+    async fn stop(mut self, telemetry: &TelemetryHub, actual_proxy_addr: &Arc<RwLock<Option<SocketAddr>>>) {
         let _ = self.shutdown_tx.send(true);
         self.sysproxy.restore();
-        for task in self.tasks.drain(..) {
-            let _ = tokio::time::timeout(Duration::from_millis(1200), task).await;
+        if let Ok(mut g) = actual_proxy_addr.write() {
+            *g = None;
+        }
+        // Await all session tasks concurrently under a single shared 1.2s deadline, then abort stragglers.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        for mut task in self.tasks.drain(..) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                task.abort();
+            } else if tokio::time::timeout(rem, &mut task).await.is_err() {
+                task.abort();
+            }
         }
         telemetry.push_log(LogLevel::Info, "Engine stopped cleanly");
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_orchestrator(
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
     config: Arc<RwLock<QatiConfig>>,
+    config_version: Arc<AtomicU64>,
+    actual_proxy_addr: Arc<RwLock<Option<SocketAddr>>>,
     scheduler: Arc<Scheduler>,
     resolver: Arc<ProcessResolver>,
     dns: Arc<PinnedDnsResolver>,
@@ -260,6 +339,8 @@ async fn run_orchestrator(
 
     let mut active: Option<ActiveSession> = None;
     let mut metrics_tick = tokio::time::interval(Duration::from_millis(250));
+    let mut conga_tick = tokio::time::interval(Duration::from_millis(1500));
+    conga_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_tick = Instant::now();
 
     loop {
@@ -270,6 +351,36 @@ async fn run_orchestrator(
                 last_tick = now;
                 scheduler.tick_metrics(elapsed);
                 telemetry.tick_app_metrics(elapsed);
+                if active.as_ref().is_some_and(|s| s.tasks.iter().all(|t| t.is_finished())) {
+                    if let Some(sess) = active.take() {
+                        sess.stop(&telemetry, &actual_proxy_addr).await;
+                    }
+                    running.store(false, Relaxed);
+                    vpn_active.store(false, Relaxed);
+                    proxy_active.store(false, Relaxed);
+                }
+            }
+            _ = conga_tick.tick() => {
+                // Run CONGA probes whenever the engine is started OR an embedded caller
+                // has active direct `dial_tcp` connections.
+                let links = scheduler.all_links();
+                let should_probe = active.is_some()
+                    || links.iter().any(|l| l.active_conns.load(Relaxed) > 0);
+                if should_probe {
+                    for link in links {
+                        if !link.enabled.load(Relaxed) || link.is_cap_reached() || link.info.if_index == 0 {
+                            continue;
+                        }
+                        let sched = scheduler.clone();
+                        tokio::spawn(async move {
+                            if let Some(rtt) = probe_adapter_conga(&link.info, Duration::from_millis(1200)).await {
+                                sched.record_probe_rtt(&link, rtt);
+                            } else {
+                                sched.autopilot().record_probe_failure(&link);
+                            }
+                        });
+                    }
+                }
             }
             _ = _watcher.wait_change() => {
                 let adapters = discover_adapters();
@@ -286,51 +397,74 @@ async fn run_orchestrator(
                 };
                 match cmd {
                     EngineCommand::Start => {
+                        if active.as_ref().is_some_and(|s| s.tasks.iter().all(|t| t.is_finished())) {
+                            if let Some(sess) = active.take() {
+                                sess.stop(&telemetry, &actual_proxy_addr).await;
+                            }
+                            running.store(false, Relaxed);
+                            vpn_active.store(false, Relaxed);
+                            proxy_active.store(false, Relaxed);
+                        }
                         if active.is_some() {
                             continue;
                         }
-                        let adapters = discover_adapters();
-                        let cfg_snap = config.read().map(|g| g.clone()).unwrap_or_default();
-                        scheduler.sync_adapters(&adapters, &cfg_snap.adapter_prefs);
-
-                        let enabled_count = scheduler
-                            .all_links()
-                            .iter()
-                            .filter(|l| l.enabled.load(Relaxed))
-                            .count();
-                        if enabled_count == 0 {
-                            telemetry.push_log(LogLevel::Warn, "Cannot start: no enabled internet adapters");
-                            telemetry.set_status("No enabled adapters — enable at least one adapter");
+                        match try_start_session(
+                            &config,
+                            &actual_proxy_addr,
+                            &scheduler,
+                            &resolver,
+                            &dns,
+                            &telemetry,
+                            &running,
+                            &vpn_active,
+                            &proxy_active,
+                            elevated,
+                        )
+                        .await
+                        {
+                            Ok((sess, _)) => active = Some(sess),
+                            Err(_) => {}
+                        }
+                    }
+                    EngineCommand::StartReady(reply) => {
+                        if active.as_ref().is_some_and(|s| s.tasks.iter().all(|t| t.is_finished())) {
+                            if let Some(sess) = active.take() {
+                                sess.stop(&telemetry, &actual_proxy_addr).await;
+                            }
+                            running.store(false, Relaxed);
+                            vpn_active.store(false, Relaxed);
+                            proxy_active.store(false, Relaxed);
+                        }
+                        if active.is_some() {
+                            let _ = reply.send(Ok(actual_proxy_addr.read().ok().and_then(|g| *g)));
                             continue;
                         }
-
-                        if cfg_snap.output_mode.uses_vpn() && !elevated {
-                            telemetry.push_log(
-                                LogLevel::Error,
-                                "Wintun VPN requires Administrator privileges (relaunch as Admin or use Proxy Only)",
-                            );
-                            telemetry.set_status("VPN requires Administrator privileges");
-                            continue;
+                        match try_start_session(
+                            &config,
+                            &actual_proxy_addr,
+                            &scheduler,
+                            &resolver,
+                            &dns,
+                            &telemetry,
+                            &running,
+                            &vpn_active,
+                            &proxy_active,
+                            elevated,
+                        )
+                        .await
+                        {
+                            Ok((sess, bound)) => {
+                                active = Some(sess);
+                                let _ = reply.send(Ok(bound));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
                         }
-
-                        active = Some(
-                            start_session(
-                                &cfg_snap,
-                                &config,
-                                &scheduler,
-                                &resolver,
-                                &dns,
-                                &telemetry,
-                                &running,
-                                &vpn_active,
-                                &proxy_active,
-                            )
-                            .await,
-                        );
                     }
                     EngineCommand::Stop => {
                         if let Some(sess) = active.take() {
-                            sess.stop(&telemetry).await;
+                            sess.stop(&telemetry, &actual_proxy_addr).await;
                         }
                         running.store(false, Relaxed);
                         vpn_active.store(false, Relaxed);
@@ -398,7 +532,7 @@ async fn run_orchestrator(
 
                         if !same_transports {
                             if let Some(sess) = active.take() {
-                                sess.stop(&telemetry).await;
+                                sess.stop(&telemetry, &actual_proxy_addr).await;
                                 running.store(false, Relaxed);
                                 vpn_active.store(false, Relaxed);
                                 proxy_active.store(false, Relaxed);
@@ -411,28 +545,26 @@ async fn run_orchestrator(
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                         telemetry.push_log(LogLevel::Info, format!("Output mode set to {}", mode.title()));
                         if was_running {
                             if same_transports {
                                 telemetry.set_status(format!("Running — {}", mode.title()));
-                            } else {
-                                let cfg_snap = config.read().map(|g| g.clone()).unwrap_or_default();
-                                if !(cfg_snap.output_mode.uses_vpn() && !elevated) {
-                                    active = Some(
-                                        start_session(
-                                            &cfg_snap,
-                                            &config,
-                                            &scheduler,
-                                            &resolver,
-                                            &dns,
-                                            &telemetry,
-                                            &running,
-                                            &vpn_active,
-                                            &proxy_active,
-                                        )
-                                        .await,
-                                    );
-                                }
+                            } else if let Ok((sess, _)) = try_start_session(
+                                &config,
+                                &actual_proxy_addr,
+                                &scheduler,
+                                &resolver,
+                                &dns,
+                                &telemetry,
+                                &running,
+                                &vpn_active,
+                                &proxy_active,
+                                elevated,
+                            )
+                            .await
+                            {
+                                active = Some(sess);
                             }
                         }
                     }
@@ -444,6 +576,7 @@ async fn run_orchestrator(
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                         telemetry.push_log(LogLevel::Info, format!("Scheduler set to {}", mode.title()));
                     }
                     EngineCommand::SetAccent(accent) => {
@@ -453,6 +586,7 @@ async fn run_orchestrator(
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                     }
                     EngineCommand::SetExperimental(exp) => {
                         let prev_enabled = config
@@ -465,6 +599,7 @@ async fn run_orchestrator(
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                         if prev_enabled != exp.enabled {
                             telemetry.push_log(
                                 LogLevel::Info,
@@ -482,16 +617,30 @@ async fn run_orchestrator(
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                         telemetry.push_log(
                             LogLevel::Info,
                             format!("Force IPv4 DNS (block IPv6 bypass) = {v}"),
                         );
                     }
+                    EngineCommand::SetBlockQuicUdp443(v) => {
+                        if let Ok(mut g) = config.write() {
+                            g.block_quic_udp443 = v;
+                            if persist {
+                                let _ = g.save();
+                            }
+                        }
+                        config_version.fetch_add(1, Relaxed);
+                        telemetry.push_log(
+                            LogLevel::Info,
+                            format!("Force HTTP/3 (QUIC UDP/443) -> TCP = {v}"),
+                        );
+                    }
                     EngineCommand::SetAdapterEnabled { name, enabled } => {
-                        update_adapter_pref(&config, &scheduler, &name, persist, |p| p.enabled = enabled);
+                        update_adapter_pref(&config, &config_version, &scheduler, &name, persist, |p| p.enabled = enabled);
                     }
                     EngineCommand::SetAdapterWeight { name, weight } => {
-                        update_adapter_pref(&config, &scheduler, &name, persist, |p| {
+                        update_adapter_pref(&config, &config_version, &scheduler, &name, persist, |p| {
                             p.weight = weight.clamp(1, 10);
                         });
                     }
@@ -522,20 +671,26 @@ async fn run_orchestrator(
                             }
                             scheduler.sync_adapters(&adapters, &g.adapter_prefs);
                         }
+                        config_version.fetch_add(1, Relaxed);
                         telemetry.push_log(LogLevel::Info, format!("Primary adapter set to {name}"));
                     }
                     EngineCommand::SetAdapterCap { name, cap_mb } => {
-                        update_adapter_pref(&config, &scheduler, &name, persist, |p| {
+                        update_adapter_pref(&config, &config_version, &scheduler, &name, persist, |p| {
                             p.data_cap_mb = cap_mb.filter(|&c| c > 0);
                         });
                     }
                     EngineCommand::SetWhitelist(list) => {
+                        let normalized: Vec<String> = list
+                            .into_iter()
+                            .filter_map(|e| QatiConfig::normalize_whitelist_entry(&e))
+                            .collect();
                         if let Ok(mut g) = config.write() {
-                            g.whitelist = list;
+                            g.whitelist = normalized;
                             if persist {
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                     }
                     EngineCommand::AddWhitelist(entry) => {
                         if let Some(norm) = QatiConfig::normalize_whitelist_entry(&entry) {
@@ -548,6 +703,7 @@ async fn run_orchestrator(
                                     telemetry.push_log(LogLevel::Info, format!("Whitelisted {norm}"));
                                 }
                             }
+                            config_version.fetch_add(1, Relaxed);
                         }
                     }
                     EngineCommand::RemoveWhitelist(entry) => {
@@ -557,24 +713,81 @@ async fn run_orchestrator(
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                     }
                     EngineCommand::SetProxyPort(port) => {
-                        if let Ok(mut g) = config.write() {
-                            g.proxy_port = port.max(1);
+                        let new_port = port.max(1);
+                        let changed = if let Ok(mut g) = config.write() {
+                            let diff = g.proxy_port != new_port;
+                            g.proxy_port = new_port;
                             if persist {
                                 let _ = g.save();
+                            }
+                            diff
+                        } else {
+                            false
+                        };
+                        config_version.fetch_add(1, Relaxed);
+                        if changed && active.is_some() && config.read().map(|g| g.output_mode.uses_proxy()).unwrap_or(false) {
+                            if let Some(sess) = active.take() {
+                                sess.stop(&telemetry, &actual_proxy_addr).await;
+                                running.store(false, Relaxed);
+                                vpn_active.store(false, Relaxed);
+                                proxy_active.store(false, Relaxed);
+                            }
+                            if let Ok((sess, _)) = try_start_session(
+                                &config,
+                                &actual_proxy_addr,
+                                &scheduler,
+                                &resolver,
+                                &dns,
+                                &telemetry,
+                                &running,
+                                &vpn_active,
+                                &proxy_active,
+                                elevated,
+                            )
+                            .await
+                            {
+                                active = Some(sess);
                             }
                         }
                     }
                     EngineCommand::SetProxyLanBind(lan) => {
-                        if let Ok(mut g) = config.write() {
-                            g.proxy_bind_addr = if lan {
-                                "0.0.0.0".to_string()
-                            } else {
-                                "127.0.0.1".to_string()
-                            };
+                        let new_bind = if lan { "0.0.0.0" } else { "127.0.0.1" };
+                        let changed = if let Ok(mut g) = config.write() {
+                            let diff = g.proxy_bind_addr != new_bind;
+                            g.proxy_bind_addr = new_bind.to_string();
                             if persist {
                                 let _ = g.save();
+                            }
+                            diff
+                        } else {
+                            false
+                        };
+                        config_version.fetch_add(1, Relaxed);
+                        if changed && active.is_some() && config.read().map(|g| g.output_mode.uses_proxy()).unwrap_or(false) {
+                            if let Some(sess) = active.take() {
+                                sess.stop(&telemetry, &actual_proxy_addr).await;
+                                running.store(false, Relaxed);
+                                vpn_active.store(false, Relaxed);
+                                proxy_active.store(false, Relaxed);
+                            }
+                            if let Ok((sess, _)) = try_start_session(
+                                &config,
+                                &actual_proxy_addr,
+                                &scheduler,
+                                &resolver,
+                                &dns,
+                                &telemetry,
+                                &running,
+                                &vpn_active,
+                                &proxy_active,
+                                elevated,
+                            )
+                            .await
+                            {
+                                active = Some(sess);
                             }
                         }
                     }
@@ -585,9 +798,15 @@ async fn run_orchestrator(
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                         if let Some(sess) = active.as_mut() {
                             if enable && proxy_active.load(Relaxed) {
-                                let port = config.read().map(|g| g.proxy_port).unwrap_or(1080);
+                                let port = actual_proxy_addr
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| *g)
+                                    .map(|a| a.port())
+                                    .unwrap_or_else(|| config.read().map(|g| g.proxy_port).unwrap_or(1080));
                                 let _ = sess.sysproxy.enable("127.0.0.1", port);
                             } else {
                                 sess.sysproxy.restore();
@@ -601,28 +820,33 @@ async fn run_orchestrator(
                                 let _ = g.save();
                             }
                         }
+                        config_version.fetch_add(1, Relaxed);
                     }
                     EngineCommand::ResetStats => {
                         scheduler.reset_stats();
                         telemetry.clear_activity();
                     }
                     EngineCommand::Shutdown => {
-                        if let Some(sess) = active.take() {
-                            sess.stop(&telemetry).await;
-                        }
-                        running.store(false, Relaxed);
-                        vpn_active.store(false, Relaxed);
-                        proxy_active.store(false, Relaxed);
                         break;
                     }
                 }
             }
         }
     }
+
+    // Unconditional cleanup on BOTH `EngineCommand::Shutdown` AND dropped `EngineHandle`
+    // so Wintun routes and Windows System Proxy are ALWAYS restored cleanly.
+    if let Some(sess) = active.take() {
+        sess.stop(&telemetry, &actual_proxy_addr).await;
+    }
+    running.store(false, Relaxed);
+    vpn_active.store(false, Relaxed);
+    proxy_active.store(false, Relaxed);
 }
 
 fn update_adapter_pref(
     config: &Arc<RwLock<QatiConfig>>,
+    config_version: &Arc<AtomicU64>,
     scheduler: &Arc<Scheduler>,
     name: &str,
     persist: bool,
@@ -654,11 +878,13 @@ fn update_adapter_pref(
         }
         scheduler.sync_adapters(&adapters, &g.adapter_prefs);
     }
+    config_version.fetch_add(1, Relaxed);
 }
 
-async fn start_session(
-    cfg: &QatiConfig,
+#[allow(clippy::too_many_arguments)]
+async fn try_start_session(
     config_arc: &Arc<RwLock<QatiConfig>>,
+    actual_proxy_addr: &Arc<RwLock<Option<SocketAddr>>>,
     scheduler: &Arc<Scheduler>,
     resolver: &Arc<ProcessResolver>,
     dns: &Arc<PinnedDnsResolver>,
@@ -666,16 +892,117 @@ async fn start_session(
     running: &Arc<AtomicBool>,
     vpn_active: &Arc<AtomicBool>,
     proxy_active: &Arc<AtomicBool>,
-) -> ActiveSession {
+    elevated: bool,
+) -> io::Result<(ActiveSession, Option<SocketAddr>)> {
+    let adapters = discover_adapters();
+    let cfg = config_arc.read().map(|g| g.clone()).unwrap_or_default();
+    // Only resync if physical adapters exist (allows synthetic test adapters in embedded mode).
+    if !adapters.is_empty() {
+        scheduler.sync_adapters(&adapters, &cfg.adapter_prefs);
+    }
+
+    let enabled_count = scheduler
+        .all_links()
+        .iter()
+        .filter(|l| l.enabled.load(Relaxed))
+        .count();
+    if enabled_count == 0 {
+        telemetry.push_log(LogLevel::Warn, "Cannot start: no enabled internet adapters");
+        telemetry.set_status("No enabled adapters — enable at least one adapter");
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no enabled internet adapters",
+        ));
+    }
+
+    if cfg.output_mode.uses_vpn() && !elevated {
+        telemetry.push_log(
+            LogLevel::Error,
+            "Wintun VPN requires Administrator privileges (relaunch as Admin or use Proxy Only)",
+        );
+        telemetry.set_status("VPN requires Administrator privileges");
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN requires Administrator privileges",
+        ));
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut tasks = Vec::new();
     let mut sysproxy = SysProxyGuard::new();
+    let mut bound_proxy_addr: Option<SocketAddr> = None;
 
-    running.store(true, Relaxed);
     vpn_active.store(false, Relaxed);
     proxy_active.store(false, Relaxed);
 
+    // Bind proxy TCP listener BEFORE marking proxy_active or enabling Windows System Proxy
+    // so port conflicts (AddrInUse) never leave Windows System Proxy pointing at a dead port.
+    if cfg.output_mode.uses_proxy() {
+        let bind_str = format!("{}:{}", cfg.proxy_bind_addr, cfg.proxy_port);
+        match TcpListener::bind(&bind_str).await {
+            Ok(listener) => {
+                let local_addr = listener.local_addr()?;
+                bound_proxy_addr = Some(local_addr);
+                if let Ok(mut g) = actual_proxy_addr.write() {
+                    *g = Some(local_addr);
+                }
+                proxy_active.store(true, Relaxed);
+                telemetry.push_log(
+                    LogLevel::Info,
+                    format!("Unified SOCKS5 + HTTP proxy listening on {local_addr}"),
+                );
+                let c = config_arc.clone();
+                let s = scheduler.clone();
+                let d = dns.clone();
+                let t = telemetry.clone();
+                let mut rx = shutdown_rx.clone();
+                let race = Duration::from_millis(cfg.race_delay_ms);
+                let conn_to = Duration::from_millis(cfg.connect_timeout_ms);
+                let proxy_flag = proxy_active.clone();
+                let addr_arc = actual_proxy_addr.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) = ProxyServer::serve_listener(
+                        listener, c, s, d, t.clone(), race, conn_to, &mut rx,
+                    )
+                    .await
+                    {
+                        t.push_log(LogLevel::Error, format!("Proxy error: {e}"));
+                    }
+                    proxy_flag.store(false, Relaxed);
+                    if let Ok(mut g) = addr_arc.write() {
+                        *g = None;
+                    }
+                }));
+
+                if cfg.set_system_proxy {
+                    if let Err(e) = sysproxy.enable("127.0.0.1", local_addr.port()) {
+                        telemetry.push_log(
+                            LogLevel::Warn,
+                            format!("Failed to set Windows System Proxy: {e}"),
+                        );
+                    } else {
+                        telemetry.push_log(
+                            LogLevel::Info,
+                            format!("Windows System Proxy set to 127.0.0.1:{}", local_addr.port()),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                telemetry.push_log(
+                    LogLevel::Error,
+                    format!("Failed to bind proxy on {bind_str}: {e}"),
+                );
+                telemetry.set_status(format!("Proxy bind failed ({bind_str}): {e}"));
+                if !cfg.output_mode.uses_vpn() {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     if cfg.output_mode.uses_vpn() {
+        let (ready_tx, ready_rx) = oneshot::channel::<io::Result<()>>();
         vpn_active.store(true, Relaxed);
         let c = config_arc.clone();
         let s = scheduler.clone();
@@ -684,83 +1011,60 @@ async fn start_session(
         let t = telemetry.clone();
         let rx = shutdown_rx.clone();
         let vpn_flag = vpn_active.clone();
+        let run_flag = running.clone();
+        let proxy_flag = proxy_active.clone();
         tasks.push(tokio::spawn(async move {
-            if let Err(e) = VpnServer::run(c, s, r, d, t.clone(), rx).await {
+            if let Err(e) = VpnServer::run_with_ready(c, s, r, d, t.clone(), rx, Some(ready_tx)).await {
                 vpn_flag.store(false, Relaxed);
+                if !proxy_flag.load(Relaxed) {
+                    run_flag.store(false, Relaxed);
+                }
                 t.push_log(LogLevel::Error, format!("VPN exited with error: {e}"));
                 t.set_status(format!("VPN error: {e}"));
             }
         }));
-    }
 
-    if cfg.output_mode.uses_proxy() {
-        proxy_active.store(true, Relaxed);
-        let bind = cfg.proxy_bind_addr.clone();
-        let port = cfg.proxy_port;
-        let c = config_arc.clone();
-        let s = scheduler.clone();
-        let d = dns.clone();
-        let t = telemetry.clone();
-        let rx = shutdown_rx.clone();
-        let race = Duration::from_millis(cfg.race_delay_ms);
-        let conn_to = Duration::from_millis(cfg.connect_timeout_ms);
-        let proxy_flag = proxy_active.clone();
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) = ProxyServer::run(bind, port, c, s, d, t.clone(), race, conn_to, rx).await
-            {
-                proxy_flag.store(false, Relaxed);
-                t.push_log(LogLevel::Error, format!("Proxy error: {e}"));
+        let vpn_init_res = match tokio::time::timeout(Duration::from_secs(10), ready_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err(io::Error::other("VPN startup task exited unexpectedly")),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Wintun VPN initialization timed out",
+            )),
+        };
+        if let Err(e) = vpn_init_res {
+            vpn_active.store(false, Relaxed);
+            if !cfg.output_mode.uses_proxy() || !proxy_active.load(Relaxed) {
+                let partial = ActiveSession {
+                    shutdown_tx,
+                    tasks,
+                    sysproxy,
+                };
+                partial.stop(telemetry, actual_proxy_addr).await;
+                running.store(false, Relaxed);
+                proxy_active.store(false, Relaxed);
+                telemetry.push_log(LogLevel::Error, format!("VPN startup failed: {e}"));
+                telemetry.set_status(format!("VPN error: {e}"));
+                return Err(e);
             }
-        }));
-
-        if cfg.set_system_proxy {
-            if let Err(e) = sysproxy.enable("127.0.0.1", cfg.proxy_port) {
-                telemetry.push_log(LogLevel::Warn, format!("Failed to set Windows System Proxy: {e}"));
-            } else {
-                telemetry.push_log(
-                    LogLevel::Info,
-                    format!("Windows System Proxy set to 127.0.0.1:{}", cfg.proxy_port),
-                );
-            }
+            telemetry.push_log(
+                LogLevel::Warn,
+                format!("VPN unavailable ({e}); continuing with local proxy"),
+            );
         }
     }
 
-    // CONGA 1.5s live queue-pressure probe: continuously detects 4G tower bufferbloat.
-    let conga_sched = scheduler.clone();
-    let mut conga_rx = shutdown_rx.clone();
-    tasks.push(tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(1500));
-        loop {
-            tokio::select! {
-                _ = conga_rx.changed() => {
-                    if *conga_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = tick.tick() => {
-                    let links = conga_sched.all_links();
-                    for link in links {
-                        if !link.enabled.load(Relaxed) || link.is_cap_reached() {
-                            continue;
-                        }
-                        let sched = conga_sched.clone();
-                        tokio::spawn(async move {
-                            if let Some(rtt) = probe_adapter_conga(&link.info, Duration::from_millis(1200)).await {
-                                sched.record_connect_success(&link, rtt);
-                            }
-                        });
-                    }
-                }
-            }
-        }
-    }));
-
+    running.store(true, Relaxed);
     telemetry.set_status(format!("Running — {}", cfg.output_mode.title()));
-    ActiveSession {
-        shutdown_tx,
-        tasks,
-        sysproxy,
-    }
+    Ok((
+        ActiveSession {
+            shutdown_tx,
+            tasks,
+            sysproxy,
+        },
+        bound_proxy_addr,
+    ))
 }
 
 pub fn print_diagnostics_and_exit() -> Vec<AdapterInfo> {

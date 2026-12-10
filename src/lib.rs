@@ -1,5 +1,7 @@
 pub mod adapter;
 pub mod api;
+pub mod autopilot;
+pub mod benchmark;
 pub mod brand;
 pub mod config;
 pub mod egress;
@@ -16,8 +18,10 @@ pub mod tray;
 pub mod ui;
 pub mod vpn;
 
-pub use api::{ConnectedStream, QatiEngine, QatiEngineBuilder};
+pub use adapter::{AdapterInfo, AdapterKind};
+pub use api::{ConnectedReadHalf, ConnectedStream, ConnectedWriteHalf, QatiEngine, QatiEngineBuilder};
 pub use config::{
     AccentColor, AdapterPref, ExperimentalConfig, OutputMode, QatiConfig, SchedulerMode,
 };
+pub use engine::{EngineCommand, EngineHandle};
 pub use telemetry::{AdapterTelemetry, AppSpeedTelemetry, LinkHealth, TelemetrySnapshot};

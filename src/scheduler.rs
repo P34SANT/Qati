@@ -1,4 +1,5 @@
 use crate::adapter::AdapterInfo;
+use crate::autopilot::Autopilot;
 use crate::config::{AdapterPref, SchedulerMode};
 use crate::process::RoutePolicy;
 use crate::telemetry::{AdapterTelemetry, LinkHealth, HISTORY_LEN};
@@ -13,7 +14,8 @@ const FAILS_BEFORE_COOLDOWN: u32 = 2;
 const SPEED_WINDOW_BUCKETS: usize = 12;
 const BTLBW_WINDOW_BUCKETS: usize = 240; // ~60s @ 250ms
 const RTPROP_WINDOW_SAMPLES: usize = 64;
-const DEFAULT_BTLBW_FLOOR_BPS: u64 = 1_000_000; // 8 Mbps 4G seed floor
+const DEFAULT_BTLBW_FLOOR_BPS: u64 = 1_000_000; // 8 Mbps initial seed before first measurement
+const MIN_BTLBW_FLOOR_BPS: u64 = 128_000; // 1 Mbps true floor for slow/congested cellular links
 const BANDIT_DISCOUNT: f64 = 0.985;
 
 pub fn now_ms() -> u64 {
@@ -41,13 +43,30 @@ pub struct LinkState {
     prev_tx_bytes: AtomicU64,
     pub rx_bps: AtomicU64,
     pub tx_bps: AtomicU64,
+    /// Instantaneous raw bytes/s from the most recent 250 ms tick (for fast stall detection).
+    pub recent_delta_bps: AtomicU64,
     pub btlbw_bps: AtomicU64,
+    pub has_bw_sample: AtomicBool,
+    pub has_rtt_sample: AtomicBool,
     pub rtprop_ms: AtomicU64,
     pub peak_rtt_ms: AtomicU64,
     pub ewma_rtt_ms: AtomicU64,
+    /// Dedicated background-probe RTT metrics (isolated from user destination RTTs
+    /// so mixing 8.8.8.8 and local CDNs never fabricates false bufferbloat).
+    pub probe_rtprop_ms: AtomicU64,
+    pub probe_peak_rtt_ms: AtomicU64,
+    pub probe_ewma_rtt_ms: AtomicU64,
+    /// Monotonically incremented on each new CONGA probe sample (prevents 6x SBD oversampling).
+    pub probe_seq: AtomicU64,
+    /// Timestamp (`now_ms()`) of the last successful CONGA probe on this adapter.
+    pub last_probe_ok_ms: AtomicU64,
     pub active_conns: AtomicUsize,
     pub active_bulk_conns: AtomicUsize,
     pub inflight_dials: AtomicUsize,
+    pub target_bulk_cap: AtomicUsize,
+    pub soft_drain_until_ms: AtomicU64,
+    pub shared_bottleneck: AtomicBool,
+    pub ramping_up: AtomicBool,
     pub consecutive_fails: AtomicU32,
     pub cooldown_until_ms: AtomicU64,
     byte_deficit_kb: AtomicI64,
@@ -55,6 +74,7 @@ pub struct LinkState {
     tx_buckets: Mutex<VecDeque<(u64, f64)>>,
     btlbw_window: Mutex<VecDeque<u64>>,
     rtprop_window: Mutex<VecDeque<u64>>,
+    probe_rtprop_window: Mutex<VecDeque<u64>>,
     bandit: Mutex<BanditStats>,
     rx_history: Mutex<VecDeque<u64>>,
     probe_status: Mutex<Option<String>>,
@@ -79,13 +99,25 @@ impl LinkState {
             prev_tx_bytes: AtomicU64::new(0),
             rx_bps: AtomicU64::new(0),
             tx_bps: AtomicU64::new(0),
+            recent_delta_bps: AtomicU64::new(u64::MAX),
             btlbw_bps: AtomicU64::new(DEFAULT_BTLBW_FLOOR_BPS),
+            has_bw_sample: AtomicBool::new(false),
+            has_rtt_sample: AtomicBool::new(false),
             rtprop_ms: AtomicU64::new(35),
             peak_rtt_ms: AtomicU64::new(40),
             ewma_rtt_ms: AtomicU64::new(40),
+            probe_rtprop_ms: AtomicU64::new(0),
+            probe_peak_rtt_ms: AtomicU64::new(0),
+            probe_ewma_rtt_ms: AtomicU64::new(0),
+            probe_seq: AtomicU64::new(0),
+            last_probe_ok_ms: AtomicU64::new(0),
             active_conns: AtomicUsize::new(0),
             active_bulk_conns: AtomicUsize::new(0),
             inflight_dials: AtomicUsize::new(0),
+            target_bulk_cap: AtomicUsize::new(6),
+            soft_drain_until_ms: AtomicU64::new(0),
+            shared_bottleneck: AtomicBool::new(false),
+            ramping_up: AtomicBool::new(false),
             consecutive_fails: AtomicU32::new(0),
             cooldown_until_ms: AtomicU64::new(0),
             byte_deficit_kb: AtomicI64::new((w as i64) * 512),
@@ -93,6 +125,7 @@ impl LinkState {
             tx_buckets: Mutex::new(VecDeque::with_capacity(SPEED_WINDOW_BUCKETS)),
             btlbw_window: Mutex::new(VecDeque::with_capacity(BTLBW_WINDOW_BUCKETS)),
             rtprop_window: Mutex::new(VecDeque::with_capacity(RTPROP_WINDOW_SAMPLES)),
+            probe_rtprop_window: Mutex::new(VecDeque::with_capacity(RTPROP_WINDOW_SAMPLES)),
             bandit: Mutex::new(BanditStats::default()),
             rx_history: Mutex::new(hist),
             probe_status: Mutex::new(None),
@@ -121,7 +154,43 @@ impl LinkState {
         self.active_bulk_conns.load(Relaxed) + self.inflight_dials.load(Relaxed)
     }
 
+    /// Fractional load that adds a small warming contribution for non-bulk active connections
+    /// so burst opens spread across adapters during TLS handshake before 64 KB is reached.
+    pub fn effective_load_f64(&self) -> f64 {
+        let bulk = self.active_bulk_conns.load(Relaxed);
+        let inflight = self.inflight_dials.load(Relaxed);
+        let non_bulk = self.active_conns.load(Relaxed).saturating_sub(bulk).min(4);
+        (bulk + inflight) as f64 + (non_bulk as f64) * 0.25
+    }
+
+    /// Decays both the 60s `btlbw_window` ring buffer and cached `btlbw_bps` so
+    /// `tick_metrics()` doesn't immediately overwrite Autopilot's peak decay 250ms later.
+    pub fn decay_btlbw(&self, factor: f64, floor_bps: u64) {
+        let floor = floor_bps.max(MIN_BTLBW_FLOOR_BPS);
+        if let Ok(mut bw_win) = self.btlbw_window.lock() {
+            for sample in bw_win.iter_mut() {
+                let decayed = ((*sample as f64) * factor) as u64;
+                *sample = decayed.max(floor).min(*sample);
+            }
+            let max_bw = bw_win.iter().copied().max().unwrap_or(floor);
+            self.btlbw_bps.store(max_bw.max(floor), Relaxed);
+        } else {
+            let cur = self.btlbw_bps.load(Relaxed);
+            let decayed = ((cur as f64) * factor) as u64;
+            self.btlbw_bps.store(decayed.max(floor), Relaxed);
+        }
+    }
+
+    pub fn is_soft_drained(&self, now: u64) -> bool {
+        self.soft_drain_until_ms.load(Relaxed) > now
+    }
+
     pub fn bloat_ratio(&self) -> f64 {
+        let p_prop = self.probe_rtprop_ms.load(Relaxed);
+        let p_peak = self.probe_peak_rtt_ms.load(Relaxed);
+        if p_prop > 0 && p_peak > 0 {
+            return ((p_peak as f64) / (p_prop.max(5) as f64)).clamp(1.0, 10.0);
+        }
         let peak = self.peak_rtt_ms.load(Relaxed).max(1) as f64;
         let prop = self.rtprop_ms.load(Relaxed).max(5) as f64;
         (peak / prop).clamp(1.0, 10.0)
@@ -175,6 +244,10 @@ impl DialGuard {
         link.inflight_dials.fetch_add(1, Relaxed);
         Self { link }
     }
+
+    pub fn link(&self) -> &Arc<LinkState> {
+        &self.link
+    }
 }
 
 impl Drop for DialGuard {
@@ -222,6 +295,7 @@ pub struct Scheduler {
     total_peak_rx_bps: AtomicU64,
     total_rx_history: Mutex<VecDeque<u64>>,
     total_tx_history: Mutex<VecDeque<u64>>,
+    autopilot: Arc<Autopilot>,
 }
 
 impl Scheduler {
@@ -239,7 +313,12 @@ impl Scheduler {
             total_peak_rx_bps: AtomicU64::new(0),
             total_rx_history: Mutex::new(rx_hist),
             total_tx_history: Mutex::new(tx_hist),
+            autopilot: Autopilot::new(),
         })
+    }
+
+    pub fn autopilot(&self) -> &Arc<Autopilot> {
+        &self.autopilot
     }
 
     pub fn set_mode(&self, mode: SchedulerMode) {
@@ -282,7 +361,13 @@ impl Scheduler {
             }
 
             if let Some(prev) = existing.get(&adapter.friendly_name) {
-                if prev.info == *adapter {
+                // Keep the exact same Arc<LinkState> across Wi-Fi link_speed / metric fluctuations
+                // so live active_conns & active_bulk_conns counters are never orphaned.
+                let same_routing_identity = prev.info.if_index == adapter.if_index
+                    && prev.info.ipv4 == adapter.ipv4
+                    && prev.info.gateway == adapter.gateway
+                    && prev.info.dns_servers == adapter.dns_servers;
+                if same_routing_identity {
                     prev.enabled.store(pref.enabled, Relaxed);
                     prev.is_primary.store(pref.is_primary, Relaxed);
                     prev.weight.store(pref.weight.clamp(1, 10), Relaxed);
@@ -304,7 +389,22 @@ impl Scheduler {
                 fresh
                     .prev_tx_bytes
                     .store(prev.prev_tx_bytes.load(Relaxed), Relaxed);
+                fresh
+                    .rx_bps
+                    .store(prev.rx_bps.load(Relaxed), Relaxed);
+                fresh
+                    .tx_bps
+                    .store(prev.tx_bps.load(Relaxed), Relaxed);
+                fresh
+                    .recent_delta_bps
+                    .store(prev.recent_delta_bps.load(Relaxed), Relaxed);
                 fresh.btlbw_bps.store(prev.btlbw_bps.load(Relaxed), Relaxed);
+                fresh
+                    .has_bw_sample
+                    .store(prev.has_bw_sample.load(Relaxed), Relaxed);
+                fresh
+                    .has_rtt_sample
+                    .store(prev.has_rtt_sample.load(Relaxed), Relaxed);
                 fresh.rtprop_ms.store(prev.rtprop_ms.load(Relaxed), Relaxed);
                 fresh
                     .peak_rtt_ms
@@ -312,7 +412,52 @@ impl Scheduler {
                 fresh
                     .ewma_rtt_ms
                     .store(prev.ewma_rtt_ms.load(Relaxed), Relaxed);
+                fresh
+                    .probe_rtprop_ms
+                    .store(prev.probe_rtprop_ms.load(Relaxed), Relaxed);
+                fresh
+                    .probe_peak_rtt_ms
+                    .store(prev.probe_peak_rtt_ms.load(Relaxed), Relaxed);
+                fresh
+                    .probe_ewma_rtt_ms
+                    .store(prev.probe_ewma_rtt_ms.load(Relaxed), Relaxed);
+                fresh
+                    .probe_seq
+                    .store(prev.probe_seq.load(Relaxed), Relaxed);
+                fresh
+                    .last_probe_ok_ms
+                    .store(prev.last_probe_ok_ms.load(Relaxed), Relaxed);
+                fresh
+                    .target_bulk_cap
+                    .store(prev.target_bulk_cap.load(Relaxed), Relaxed);
+                fresh
+                    .byte_deficit_kb
+                    .store(prev.byte_deficit_kb.load(Relaxed), Relaxed);
                 fresh.set_probe_status(prev.probe_status());
+                if let (Ok(old_b), Ok(mut new_b)) = (prev.rx_buckets.lock(), fresh.rx_buckets.lock())
+                {
+                    *new_b = old_b.clone();
+                }
+                if let (Ok(old_b), Ok(mut new_b)) = (prev.tx_buckets.lock(), fresh.tx_buckets.lock())
+                {
+                    *new_b = old_b.clone();
+                }
+                if let (Ok(old_b), Ok(mut new_b)) =
+                    (prev.btlbw_window.lock(), fresh.btlbw_window.lock())
+                {
+                    *new_b = old_b.clone();
+                }
+                if let (Ok(old_b), Ok(mut new_b)) =
+                    (prev.rtprop_window.lock(), fresh.rtprop_window.lock())
+                {
+                    *new_b = old_b.clone();
+                }
+                if let (Ok(old_b), Ok(mut new_b)) = (
+                    prev.probe_rtprop_window.lock(),
+                    fresh.probe_rtprop_window.lock(),
+                ) {
+                    *new_b = old_b.clone();
+                }
                 if let (Ok(old_h), Ok(mut new_h)) =
                     (prev.rx_history.lock(), fresh.rx_history.lock())
                 {
@@ -321,6 +466,8 @@ impl Scheduler {
                 if let (Ok(old_b), Ok(mut new_b)) = (prev.bandit.lock(), fresh.bandit.lock()) {
                     *new_b = *old_b;
                 }
+                // Soft-drain old LinkState so lingering pooled Keep-Alive sockets cycle cleanly.
+                prev.soft_drain_until_ms.store(u64::MAX, Relaxed);
                 next.push(fresh);
             } else {
                 next.push(Arc::new(LinkState::new(adapter.clone(), &pref)));
@@ -330,11 +477,25 @@ impl Scheduler {
         if !any_primary {
             if let Some(first_phys) = next
                 .iter()
-                .find(|l| !l.info.kind.is_virtual() && l.enabled.load(Relaxed))
-                .or_else(|| next.iter().find(|l| !l.info.kind.is_virtual()))
+                .filter(|l| !l.info.kind.is_virtual() && l.enabled.load(Relaxed))
+                .min_by_key(|l| l.info.metric)
+                .or_else(|| {
+                    next.iter()
+                        .filter(|l| !l.info.kind.is_virtual())
+                        .min_by_key(|l| l.info.metric)
+                })
                 .or_else(|| next.first())
             {
                 first_phys.is_primary.store(true, Relaxed);
+            }
+        }
+
+        // Immediately mark unplugged/removed adapters dead so in-flight Keep-Alive workers
+        // and range retries abandon them in 0 ms instead of waiting for timeouts.
+        for (name, old) in &existing {
+            if !next.iter().any(|l| &l.info.friendly_name == name) {
+                old.enabled.store(false, Relaxed);
+                old.soft_drain_until_ms.store(u64::MAX, Relaxed);
             }
         }
 
@@ -357,11 +518,36 @@ impl Scheduler {
 
         if policy == RoutePolicy::BypassPrimary {
             let mut out = Vec::with_capacity(links.len());
-            // Automatically pick the lowest-metric healthy physical adapter (no manual Primary config needed).
+            // Prefer the user's designated Primary NIC if healthy, then lowest-metric healthy physical NIC.
             if let Some(primary) = links
                 .iter()
-                .filter(|l| !l.info.kind.is_virtual() && l.enabled.load(Relaxed) && !l.is_cap_reached())
-                .min_by_key(|l| l.info.metric)
+                .find(|l| {
+                    l.is_primary.load(Relaxed)
+                        && l.enabled.load(Relaxed)
+                        && !l.is_cap_reached()
+                        && !l.is_in_cooldown(now)
+                })
+                .or_else(|| {
+                    links
+                        .iter()
+                        .filter(|l| {
+                            !l.info.kind.is_virtual()
+                                && l.enabled.load(Relaxed)
+                                && !l.is_cap_reached()
+                                && !l.is_in_cooldown(now)
+                        })
+                        .min_by_key(|l| l.info.metric)
+                })
+                .or_else(|| {
+                    links
+                        .iter()
+                        .filter(|l| {
+                            !l.info.kind.is_virtual()
+                                && l.enabled.load(Relaxed)
+                                && !l.is_cap_reached()
+                        })
+                        .min_by_key(|l| l.info.metric)
+                })
                 .or_else(|| {
                     links
                         .iter()
@@ -372,6 +558,16 @@ impl Scheduler {
                 .or_else(|| links.first())
             {
                 out.push(primary.clone());
+            }
+            // Add non-cooldown enabled fallbacks first, then cooldown fallbacks last.
+            for l in &links {
+                if !out.iter().any(|x| Arc::ptr_eq(x, l))
+                    && l.enabled.load(Relaxed)
+                    && !l.is_cap_reached()
+                    && !l.is_in_cooldown(now)
+                {
+                    out.push(l.clone());
+                }
             }
             for l in &links {
                 if !out.iter().any(|x| Arc::ptr_eq(x, l))
@@ -391,6 +587,7 @@ impl Scheduler {
             .collect();
 
         if eligible.is_empty() {
+            // Only fall back to cooldown links; NEVER violate explicit `enabled == false` or `data_cap_mb`.
             eligible = links
                 .iter()
                 .filter(|l| l.enabled.load(Relaxed) && !l.is_cap_reached())
@@ -398,9 +595,6 @@ impl Scheduler {
                 .collect();
         }
         if eligible.is_empty() {
-            if let Some(primary) = links.iter().find(|l| l.is_primary.load(Relaxed)).or(links.first()) {
-                return vec![primary.clone()];
-            }
             return Vec::new();
         }
 
@@ -410,13 +604,16 @@ impl Scheduler {
         }
 
         let mode = self.mode();
+        // Precompute frozen sort keys BEFORE sorting so concurrent atomic updates never violate
+        // strict weak ordering (which panics in Rust 1.81+ driftsort).
         match mode {
             SchedulerMode::BbrHeadroom => {
-                eligible.sort_by(|a, b| {
-                    let ca = bbr_headroom_cost(a);
-                    let cb = bbr_headroom_cost(b);
-                    ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                let mut keyed: Vec<(f64, Arc<LinkState>)> = eligible
+                    .into_iter()
+                    .map(|l| (bbr_headroom_cost(&l, now), l))
+                    .collect();
+                keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+                eligible = keyed.into_iter().map(|(_, l)| l).collect();
             }
             SchedulerMode::BanditUcb1 => {
                 let total_pulls: f64 = eligible
@@ -424,15 +621,14 @@ impl Scheduler {
                     .map(|l| l.bandit_stats().pulls)
                     .sum::<f64>()
                     + 1.0;
-                eligible.sort_by(|a, b| {
-                    let sa = ucb1_score(a, total_pulls);
-                    let sb = ucb1_score(b, total_pulls);
-                    sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                let mut keyed: Vec<(f64, Arc<LinkState>)> = eligible
+                    .into_iter()
+                    .map(|l| (ucb1_score(&l, total_pulls, now), l))
+                    .collect();
+                keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
+                eligible = keyed.into_iter().map(|(_, l)| l).collect();
             }
             SchedulerMode::DeficitByteFair => {
-                // Only replenish a DWRR round when all eligible links have exhausted
-                // their current byte budget; tick_metrics also replenishes over time.
                 let all_exhausted = eligible.iter().all(|l| {
                     l.byte_deficit_kb.load(Relaxed)
                         - (l.inflight_dials.load(Relaxed) as i64 * 1024)
@@ -448,13 +644,25 @@ impl Scheduler {
                         });
                     }
                 }
-                eligible.sort_by(|a, b| {
-                    let da = a.byte_deficit_kb.load(Relaxed)
-                        - (a.inflight_dials.load(Relaxed) as i64 * 1024);
-                    let db = b.byte_deficit_kb.load(Relaxed)
-                        - (b.inflight_dials.load(Relaxed) as i64 * 1024);
-                    db.cmp(&da)
-                });
+                let mut keyed: Vec<(i64, Arc<LinkState>)> = eligible
+                    .into_iter()
+                    .map(|l| {
+                        let base = l.byte_deficit_kb.load(Relaxed)
+                            - (l.inflight_dials.load(Relaxed) as i64 * 1024)
+                            - (l.active_bulk_conns.load(Relaxed) as i64 * 512);
+                        let bloat_pen = ((l.bloat_ratio() - 1.0).max(0.0) * 1500.0) as i64;
+                        let cap_pen = if l.effective_load() >= l.target_bulk_cap.load(Relaxed).max(2)
+                        {
+                            2048
+                        } else {
+                            0
+                        };
+                        let drain_pen = if l.is_soft_drained(now) { 100_000 } else { 0 };
+                        (base - bloat_pen - cap_pen - drain_pen, l)
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| b.0.cmp(&a.0));
+                eligible = keyed.into_iter().map(|(_, l)| l).collect();
             }
         }
 
@@ -470,21 +678,67 @@ impl Scheduler {
         (candidates, guard)
     }
 
+    /// Records a real user-connection handshake RTT (updates display RTT and clears
+    /// cooldown, without mixing arbitrary destination RTTs into the CONGA probe bloat baseline).
     pub fn record_connect_success(&self, link: &LinkState, rtt_ms: u64) {
         let rtt = rtt_ms.max(1);
         link.consecutive_fails.store(0, Relaxed);
         link.cooldown_until_ms.store(0, Relaxed);
+        let first_rtt = !link.has_rtt_sample.swap(true, Relaxed);
 
         let prev_ewma = link.ewma_rtt_ms.load(Relaxed);
-        let next_ewma = if prev_ewma == 0 {
+        let next_ewma = if first_rtt || prev_ewma == 0 {
             rtt
         } else {
             ((prev_ewma * 3) + rtt) / 4
         };
         link.ewma_rtt_ms.store(next_ewma, Relaxed);
 
-        // Finagle PeakEWMA: reacts fast to latency spikes, decays smoothly on recovery.
-        let prev_peak = link.peak_rtt_ms.load(Relaxed);
+        // Only update legacy rtprop/peak when dedicated probe metrics haven't been seeded yet.
+        if link.probe_rtprop_ms.load(Relaxed) == 0 {
+            let prev_peak = link.peak_rtt_ms.load(Relaxed);
+            let next_peak = if first_rtt || prev_peak == 0 {
+                rtt
+            } else if rtt > prev_peak {
+                (prev_peak * 4 + rtt * 6) / 10
+            } else {
+                (prev_peak * 85 + rtt * 15) / 100
+            };
+            link.peak_rtt_ms.store(next_peak.max(1), Relaxed);
+
+            if let Ok(mut w) = link.rtprop_window.lock() {
+                if w.len() >= RTPROP_WINDOW_SAMPLES {
+                    w.pop_front();
+                }
+                w.push_back(rtt);
+                if let Some(&min_rtt) = w.iter().min() {
+                    link.rtprop_ms.store(min_rtt.max(5), Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Records a dedicated background CONGA probe RTT against the adapter's fixed probe target.
+    /// Keeping probe RTTs isolated guarantees `bloat_ratio()` measures genuine queue inflation
+    /// instead of destination-distance differences.
+    pub fn record_probe_rtt(&self, link: &LinkState, rtt_ms: u64) {
+        let rtt = rtt_ms.max(1);
+        link.consecutive_fails.store(0, Relaxed);
+        link.cooldown_until_ms.store(0, Relaxed);
+        link.has_rtt_sample.store(true, Relaxed);
+        link.last_probe_ok_ms.store(now_ms(), Relaxed);
+        link.probe_seq.fetch_add(1, Relaxed);
+
+        let prev_ewma = link.probe_ewma_rtt_ms.load(Relaxed);
+        let next_ewma = if prev_ewma == 0 {
+            rtt
+        } else {
+            ((prev_ewma * 3) + rtt) / 4
+        };
+        link.probe_ewma_rtt_ms.store(next_ewma, Relaxed);
+        link.ewma_rtt_ms.store(next_ewma, Relaxed);
+
+        let prev_peak = link.probe_peak_rtt_ms.load(Relaxed);
         let next_peak = if prev_peak == 0 {
             rtt
         } else if rtt > prev_peak {
@@ -492,16 +746,15 @@ impl Scheduler {
         } else {
             (prev_peak * 85 + rtt * 15) / 100
         };
-        link.peak_rtt_ms.store(next_peak.max(1), Relaxed);
+        link.probe_peak_rtt_ms.store(next_peak.max(1), Relaxed);
 
-        // Update windowed RTprop (minimum propagation RTT).
-        if let Ok(mut w) = link.rtprop_window.lock() {
+        if let Ok(mut w) = link.probe_rtprop_window.lock() {
             if w.len() >= RTPROP_WINDOW_SAMPLES {
                 w.pop_front();
             }
             w.push_back(rtt);
             if let Some(&min_rtt) = w.iter().min() {
-                link.rtprop_ms.store(min_rtt.max(5), Relaxed);
+                link.probe_rtprop_ms.store(min_rtt.max(5), Relaxed);
             }
         }
     }
@@ -527,6 +780,8 @@ impl Scheduler {
 
             let delta_rx = rx_now.saturating_sub(rx_prev);
             let delta_tx = tx_now.saturating_sub(tx_prev);
+            let raw_delta_bps = (((delta_rx + delta_tx) as f64) / secs) as u64;
+            link.recent_delta_bps.store(raw_delta_bps, Relaxed);
 
             // Update Byte-Deficit DWRR budget: deduct transferred KB and add modest time quantum.
             let delta_kb = ((delta_rx + delta_tx) / 1024) as i64;
@@ -556,19 +811,29 @@ impl Scheduler {
 
             // Update BBR BtlBw rolling max over 60s window.
             let win_total = win_rx + win_tx;
+            if win_total > 0 {
+                link.has_bw_sample.store(true, Relaxed);
+            }
             if let Ok(mut bw_win) = link.btlbw_window.lock() {
                 if bw_win.len() >= BTLBW_WINDOW_BUCKETS {
                     bw_win.pop_front();
                 }
                 bw_win.push_back(win_total);
                 let max_bw = bw_win.iter().copied().max().unwrap_or(0);
-                link.btlbw_bps
-                    .store(max_bw.max(DEFAULT_BTLBW_FLOOR_BPS), Relaxed);
+                let floor = if link.has_bw_sample.load(Relaxed) {
+                    MIN_BTLBW_FLOOR_BPS
+                } else {
+                    DEFAULT_BTLBW_FLOOR_BPS
+                };
+                link.btlbw_bps.store(max_bw.max(floor), Relaxed);
             }
 
-            // Online bandit feedback for active bulk flows so long downloads steer continuously.
-            if link.active_bulk_conns.load(Relaxed) > 0 && win_total > 64 * 1024 {
-                link.record_bandit_reward(win_total, 0.15);
+            // Online bandit feedback for active steady bulk flows (normalized per-flow,
+            // including low rewards for stalled/slow links so they don't keep stale high scores).
+            let bulk = link.active_bulk_conns.load(Relaxed);
+            if bulk > 0 && !link.ramping_up.load(Relaxed) {
+                let per_flow_bps = win_total / (bulk as u64);
+                link.record_bandit_reward(per_flow_bps, 0.15);
             }
 
             if let Ok(mut hist) = link.rx_history.lock() {
@@ -578,6 +843,9 @@ impl Scheduler {
                 hist.push_back(smoothed_rx);
             }
         }
+
+        // Run closed-loop Auto-Behavioral Engine (ramp-up guard, SBD, AIMD cap, stall watchdog).
+        self.autopilot.tick(&links, secs);
 
         let _ = self.total_peak_rx_bps.fetch_max(total_rx_bps, Relaxed);
 
@@ -597,6 +865,7 @@ impl Scheduler {
 
     pub fn reset_stats(&self) {
         self.total_peak_rx_bps.store(0, Relaxed);
+        self.autopilot.reset();
         for link in self.all_links() {
             link.rx_bytes_total.store(0, Relaxed);
             link.tx_bytes_total.store(0, Relaxed);
@@ -604,7 +873,18 @@ impl Scheduler {
             link.prev_tx_bytes.store(0, Relaxed);
             link.rx_bps.store(0, Relaxed);
             link.tx_bps.store(0, Relaxed);
+            link.recent_delta_bps.store(u64::MAX, Relaxed);
             link.btlbw_bps.store(DEFAULT_BTLBW_FLOOR_BPS, Relaxed);
+            link.has_bw_sample.store(false, Relaxed);
+            link.has_rtt_sample.store(false, Relaxed);
+            link.target_bulk_cap.store(6, Relaxed);
+            link.soft_drain_until_ms.store(0, Relaxed);
+            link.cooldown_until_ms.store(0, Relaxed);
+            link.consecutive_fails.store(0, Relaxed);
+            link.shared_bottleneck.store(false, Relaxed);
+            link.ramping_up.store(false, Relaxed);
+            let w = link.weight.load(Relaxed).max(1) as i64;
+            link.byte_deficit_kb.store(w * 512, Relaxed);
             if let Ok(mut b) = link.rx_buckets.lock() {
                 b.clear();
             }
@@ -660,16 +940,7 @@ impl Scheduler {
         let mut total_tx_bytes = 0u64;
         let mut total_conns = 0usize;
 
-        for link in &links {
-            let rx_bps = link.rx_bps.load(Relaxed);
-            let tx_bps = link.tx_bps.load(Relaxed);
-            total_rx_bps += rx_bps;
-            total_tx_bps += tx_bps;
-            total_rx_bytes += link.rx_bytes_total.load(Relaxed);
-            total_tx_bytes += link.tx_bytes_total.load(Relaxed);
-            total_conns += link.active_conns.load(Relaxed);
-        }
-
+        // Single consistent pass over each link's atomic counters so sums match per-adapter rows.
         for link in &links {
             let rx_bps = link.rx_bps.load(Relaxed);
             let tx_bps = link.tx_bps.load(Relaxed);
@@ -684,14 +955,18 @@ impl Scheduler {
                 .map(|g| g.iter().copied().collect())
                 .unwrap_or_else(|_| vec![0; HISTORY_LEN]);
 
-            let share_pct = if total_rx_bps > 0 {
-                ((rx_bps as f64 / total_rx_bps as f64) * 100.0) as f32
-            } else {
-                0.0
-            };
-            let btlbw = link.btlbw_bps.load(Relaxed).max(DEFAULT_BTLBW_FLOOR_BPS);
+            total_rx_bps += rx_bps;
+            total_tx_bps += tx_bps;
+            total_rx_bytes += rx_bytes;
+            total_tx_bytes += tx_bytes;
+            total_conns += active_conns;
+
+            let has_bw = link.has_bw_sample.load(Relaxed);
+            let has_rtt = link.has_rtt_sample.load(Relaxed);
+            let btlbw_internal = link.btlbw_bps.load(Relaxed).max(MIN_BTLBW_FLOOR_BPS);
+            let btlbw_display = if has_bw { btlbw_internal } else { 0 };
             let saturation_pct = if rx_bps + tx_bps > 0 {
-                (((rx_bps + tx_bps) as f64 / btlbw as f64) * 100.0).clamp(0.0, 100.0) as f32
+                (((rx_bps + tx_bps) as f64 / btlbw_internal as f64) * 100.0).clamp(0.0, 100.0) as f32
             } else {
                 0.0
             };
@@ -708,15 +983,26 @@ impl Scheduler {
                 total_tx_bytes: tx_bytes,
                 active_conns,
                 bulk_conns,
-                ewma_rtt_ms: link.ewma_rtt_ms.load(Relaxed),
-                btlbw_bps: btlbw,
-                bloat_ratio_x10: (link.bloat_ratio() * 10.0).round() as u32,
-                share_pct,
+                ewma_rtt_ms: if has_rtt { link.ewma_rtt_ms.load(Relaxed) } else { 0 },
+                btlbw_bps: btlbw_display,
+                bloat_ratio_x10: if has_rtt {
+                    (link.bloat_ratio() * 10.0).round() as u32
+                } else {
+                    0
+                },
+                share_pct: 0.0,
                 saturation_pct,
                 health: link.health(now),
                 rx_history,
                 probe_status: link.probe_status(),
             });
+        }
+
+        if total_rx_bps > 0 {
+            for item in &mut out {
+                item.share_pct =
+                    ((item.rx_bps as f64 / total_rx_bps as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            }
         }
 
         let total_rx_history = self
@@ -784,23 +1070,37 @@ fn smooth_speed(prev: u64, win_avg: u64, idle_tail: bool) -> u64 {
     }
 }
 
-fn bbr_headroom_cost(link: &LinkState) -> f64 {
+fn bbr_headroom_cost(link: &LinkState, now: u64) -> f64 {
+    let btlbw = link.btlbw_bps.load(Relaxed).max(MIN_BTLBW_FLOOR_BPS) as f64;
+    let w_mult = (link.weight.load(Relaxed).max(1) as f64) / 5.0;
+    // Near-linear capacity scaling (pow 0.85) with wide dynamic range so asymmetric links
+    // (e.g., 25 MB/s Wi-Fi + 1 MB/s 4G) distribute flows proportionally to actual bandwidth.
+    let bw_factor = ((btlbw / (DEFAULT_BTLBW_FLOOR_BPS as f64)).powf(0.85) * w_mult).clamp(0.20, 16.0);
+    let soft_drained = link.is_soft_drained(now);
+    let bloat = link.bloat_ratio().min(5.0);
+    let bloat_penalty = 1.0 + (bloat - 1.0) * 0.45;
+
     let effective_load = link.effective_load();
     if effective_load == 0 {
-        return 0.0;
+        let base = 0.01 * bloat_penalty / bw_factor;
+        // Soft-drained / stalled links must NEVER beat an actively flowing healthy link.
+        return if soft_drained { base + 1000.0 } else { base };
     }
-    let btlbw = link.btlbw_bps.load(Relaxed).max(DEFAULT_BTLBW_FLOOR_BPS) as f64;
+    let load_f = link.effective_load_f64();
     let cur = (link.rx_bps.load(Relaxed) + link.tx_bps.load(Relaxed)) as f64;
     let util = (cur / btlbw).clamp(0.0, 1.5);
     let headroom = (1.0 - 0.55 * util).max(0.20);
-    let bloat = link.bloat_ratio().min(5.0);
-    let bloat_penalty = 1.0 + (bloat - 1.0) * 0.45;
-    // Equal max-drain: scale capacity strictly by observed bottleneck bandwidth, not manual weights.
-    let bw_factor = (btlbw / (DEFAULT_BTLBW_FLOOR_BPS as f64)).sqrt().clamp(0.7, 3.5);
-    (effective_load as f64) * bloat_penalty / (bw_factor * headroom)
+    let target_cap = link.target_bulk_cap.load(Relaxed).max(2);
+    let cap_penalty = if effective_load >= target_cap { 2.4 } else { 1.0 };
+    let drain_add = if soft_drained { 1000.0 } else { 0.0 };
+
+    drain_add + (load_f * bloat_penalty * cap_penalty) / (bw_factor * headroom)
 }
 
-fn ucb1_score(link: &LinkState, total_pulls: f64) -> f64 {
+fn ucb1_score(link: &LinkState, total_pulls: f64, now: u64) -> f64 {
+    if link.is_soft_drained(now) {
+        return -1000.0;
+    }
     let stats = link.bandit_stats();
     let effective_load = link.effective_load();
     if effective_load == 0 && stats.pulls < 1.0 {
@@ -813,8 +1113,16 @@ fn ucb1_score(link: &LinkState, total_pulls: f64) -> f64 {
     };
     let explore = 0.65 * ((total_pulls.ln().max(0.0)) / (stats.pulls + 0.5)).sqrt();
     let w_mult = (link.weight.load(Relaxed).max(1) as f64) / 5.0;
-    let load_pen = 0.18 * (effective_load as f64) / w_mult;
-    (mean_reward * w_mult) + explore - load_pen
+    let bloat = link.bloat_ratio().min(5.0);
+    let bloat_pen = (bloat - 1.0) * 0.25 * mean_reward.max(0.5);
+    let target_cap = link.target_bulk_cap.load(Relaxed).max(2);
+    let cap_pen = if effective_load >= target_cap {
+        0.5 * mean_reward.max(0.5)
+    } else {
+        0.0
+    };
+    let load_pen = 0.22 * link.effective_load_f64() * mean_reward.max(0.5) / w_mult;
+    (mean_reward * w_mult) + explore - load_pen - bloat_pen - cap_pen
 }
 
 #[cfg(test)]

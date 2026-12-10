@@ -1,5 +1,6 @@
 /target
 /Qati-Release
+/qat-release
 *.log
 *.tmp
 *.zip

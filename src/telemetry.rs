@@ -2,8 +2,9 @@ use crate::adapter::AdapterInfo;
 use crate::process::RoutePolicy;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock};
+use std::io::Write as _;
+use std::time::{Duration, Instant};
 
 pub const HISTORY_LEN: usize = 60;
 const MAX_FLOWS: usize = 100;
@@ -102,6 +103,7 @@ pub struct TelemetrySnapshot {
     pub proxy_active: bool,
     pub is_elevated: bool,
     pub status_message: String,
+    pub bottleneck_status: Option<String>,
     pub total_rx_bps: u64,
     pub total_tx_bps: u64,
     pub total_peak_rx_bps: u64,
@@ -126,6 +128,7 @@ impl Default for TelemetrySnapshot {
             proxy_active: false,
             is_elevated: false,
             status_message: "Idle — select adapters and press Start".to_string(),
+            bottleneck_status: None,
             total_rx_bps: 0,
             total_tx_bps: 0,
             total_peak_rx_bps: 0,
@@ -144,14 +147,53 @@ impl Default for TelemetrySnapshot {
     }
 }
 
+/// Lock-free per-app byte accumulator used on the hot I/O copy path so concurrent
+/// TCP/UDP flows never contend on a global `RwLock` or allocate strings per chunk.
 #[derive(Debug, Default)]
+pub struct AppCounter {
+    total_bytes: AtomicU64,
+    pending_rx: AtomicU64,
+}
+
+impl AppCounter {
+    #[inline]
+    pub fn add_rx(&self, n: u64) {
+        if n > 0 {
+            self.total_bytes.fetch_add(n, Relaxed);
+            self.pending_rx.fetch_add(n, Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn add_tx(&self, n: u64) {
+        if n > 0 {
+            self.total_bytes.fetch_add(n, Relaxed);
+        }
+    }
+}
+
+#[derive(Debug)]
 struct AppAccumulator {
-    total_bytes: u64,
-    pending_rx: u64,
+    counter: Arc<AppCounter>,
     smoothed_rx_bps: u64,
     buckets: VecDeque<(u64, f64)>,
     adapters_seen: HashSet<String>,
+    last_active: Instant,
 }
+
+impl Default for AppAccumulator {
+    fn default() -> Self {
+        Self {
+            counter: Arc::new(AppCounter::default()),
+            smoothed_rx_bps: 0,
+            buckets: VecDeque::with_capacity(APP_WINDOW_BUCKETS),
+            adapters_seen: HashSet::new(),
+            last_active: Instant::now(),
+        }
+    }
+}
+
+const MAX_FILE_LOG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
 pub struct TelemetryHub {
@@ -161,6 +203,8 @@ pub struct TelemetryHub {
     apps: RwLock<HashMap<String, AppAccumulator>>,
     combined_flows: AtomicU64,
     bypassed_flows: AtomicU64,
+    version: AtomicU64,
+    log_file: Mutex<Option<(std::fs::File, usize)>>,
 }
 
 impl TelemetryHub {
@@ -172,7 +216,26 @@ impl TelemetryHub {
             apps: RwLock::new(HashMap::new()),
             combined_flows: AtomicU64::new(0),
             bypassed_flows: AtomicU64::new(0),
+            version: AtomicU64::new(1),
+            log_file: Mutex::new(None),
         })
+    }
+
+    pub fn enable_file_log(&self, path: std::path::PathBuf) {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(file) = std::fs::File::create(&path) {
+            if let Ok(mut g) = self.log_file.lock() {
+                *g = Some((file, 0));
+            }
+        }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Relaxed)
     }
 
     pub fn record_policy(&self, policy: RoutePolicy) {
@@ -194,23 +257,52 @@ impl TelemetryHub {
         )
     }
 
+    /// Obtains (or registers) a lock-free atomic byte counter for `(exe_name, adapter_name)`
+    /// once per flow so hot-path packet/stream reads never take a write lock.
+    pub fn register_app_counter(&self, exe_name: &str, adapter_name: &str) -> Arc<AppCounter> {
+        if let Ok(guard) = self.apps.read() {
+            if let Some(acc) = guard.get(exe_name) {
+                if acc.adapters_seen.contains(adapter_name) {
+                    return acc.counter.clone();
+                }
+            }
+        }
+        if let Ok(mut guard) = self.apps.write() {
+            let entry = guard.entry(exe_name.to_string()).or_default();
+            entry.adapters_seen.insert(adapter_name.to_string());
+            entry.last_active = Instant::now();
+            return entry.counter.clone();
+        }
+        Arc::new(AppCounter::default())
+    }
+
     pub fn record_app_bytes(&self, exe_name: &str, adapter_name: &str, rx: u64, tx: u64) {
         if rx == 0 && tx == 0 {
             return;
         }
-        if let Ok(mut guard) = self.apps.write() {
-            let entry = guard.entry(exe_name.to_string()).or_default();
-            entry.total_bytes = entry.total_bytes.saturating_add(rx + tx);
-            entry.pending_rx = entry.pending_rx.saturating_add(rx);
-            entry.adapters_seen.insert(adapter_name.to_string());
+        if let Ok(guard) = self.apps.read() {
+            if let Some(acc) = guard.get(exe_name) {
+                if acc.adapters_seen.contains(adapter_name) {
+                    acc.counter.add_rx(rx);
+                    acc.counter.add_tx(tx);
+                    return;
+                }
+            }
         }
+        let counter = self.register_app_counter(exe_name, adapter_name);
+        counter.add_rx(rx);
+        counter.add_tx(tx);
     }
 
     pub fn tick_app_metrics(&self, elapsed_secs: f64) {
         let secs = elapsed_secs.max(0.05);
         if let Ok(mut guard) = self.apps.write() {
+            let now = Instant::now();
             for acc in guard.values_mut() {
-                let delta = std::mem::take(&mut acc.pending_rx);
+                let delta = acc.counter.pending_rx.swap(0, Relaxed);
+                if delta > 0 {
+                    acc.last_active = now;
+                }
                 if acc.buckets.len() >= APP_WINDOW_BUCKETS {
                     acc.buckets.pop_front();
                 }
@@ -229,6 +321,17 @@ impl TelemetryHub {
                 } else {
                     ((acc.smoothed_rx_bps as f64) * 0.70 + (win_bps as f64) * 0.30) as u64
                 };
+                if acc.smoothed_rx_bps == 0
+                    && now.duration_since(acc.last_active) > Duration::from_secs(60)
+                {
+                    acc.adapters_seen.clear();
+                }
+            }
+            if guard.len() > 64 {
+                guard.retain(|_, acc| {
+                    acc.smoothed_rx_bps > 0
+                        || now.duration_since(acc.last_active) < Duration::from_secs(600)
+                });
             }
         }
     }
@@ -239,12 +342,18 @@ impl TelemetryHub {
             .read()
             .map(|g| {
                 g.iter()
-                    .filter(|(_, acc)| acc.total_bytes >= 16 * 1024 || acc.smoothed_rx_bps > 0)
-                    .map(|(name, acc)| AppSpeedTelemetry {
-                        exe_name: name.clone(),
-                        rx_bps: acc.smoothed_rx_bps,
-                        total_bytes: acc.total_bytes,
-                        adapter_count: acc.adapters_seen.len(),
+                    .filter_map(|(name, acc)| {
+                        let total_bytes = acc.counter.total_bytes.load(Relaxed);
+                        if total_bytes >= 16 * 1024 || acc.smoothed_rx_bps > 0 {
+                            Some(AppSpeedTelemetry {
+                                exe_name: name.clone(),
+                                rx_bps: acc.smoothed_rx_bps,
+                                total_bytes,
+                                adapter_count: acc.adapters_seen.len(),
+                            })
+                        } else {
+                            None
+                        }
                     })
                     .collect()
             })
@@ -263,6 +372,7 @@ impl TelemetryHub {
         if let Ok(mut guard) = self.status_message.write() {
             *guard = msg.into();
         }
+        self.version.fetch_add(1, Relaxed);
     }
 
     pub fn status(&self) -> String {
@@ -274,6 +384,7 @@ impl TelemetryHub {
 
     pub fn push_log(&self, level: LogLevel, message: impl Into<String>) {
         let msg = message.into();
+        let ts = timestamp_hms();
         match level {
             LogLevel::Info => tracing::info!("{msg}"),
             LogLevel::Warn => tracing::warn!("{msg}"),
@@ -284,11 +395,22 @@ impl TelemetryHub {
                 guard.pop_front();
             }
             guard.push_back(LogEntry {
-                timestamp: timestamp_hms(),
+                timestamp: ts.clone(),
                 level,
-                message: msg,
+                message: msg.clone(),
             });
         }
+        if let Ok(mut f_guard) = self.log_file.lock() {
+            if let Some((ref mut file, ref mut written)) = *f_guard {
+                if *written < MAX_FILE_LOG_BYTES {
+                    let line = format!("[{ts}] [{}] {msg}\n", level.tag());
+                    if file.write_all(line.as_bytes()).is_ok() {
+                        *written += line.len();
+                    }
+                }
+            }
+        }
+        self.version.fetch_add(1, Relaxed);
     }
 
     pub fn push_flow(
@@ -314,19 +436,28 @@ impl TelemetryHub {
                 bytes_transferred,
             });
         }
+        self.version.fetch_add(1, Relaxed);
     }
 
     pub fn recent_flows(&self) -> Vec<FlowRecord> {
+        self.recent_flows_limited(MAX_FLOWS)
+    }
+
+    pub fn recent_flows_limited(&self, limit: usize) -> Vec<FlowRecord> {
         self.flows
             .read()
-            .map(|g| g.iter().rev().cloned().collect())
+            .map(|g| g.iter().rev().take(limit).cloned().collect())
             .unwrap_or_default()
     }
 
     pub fn logs(&self) -> Vec<LogEntry> {
+        self.logs_limited(MAX_LOGS)
+    }
+
+    pub fn logs_limited(&self, limit: usize) -> Vec<LogEntry> {
         self.logs
             .read()
-            .map(|g| g.iter().rev().cloned().collect())
+            .map(|g| g.iter().rev().take(limit).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -342,10 +473,38 @@ impl TelemetryHub {
         if let Ok(mut guard) = self.apps.write() {
             guard.clear();
         }
+        self.version.fetch_add(1, Relaxed);
     }
 }
 
+#[cfg(windows)]
 pub fn timestamp_hms() -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(st: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin::default();
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
+}
+
+#[cfg(not(windows))]
+pub fn timestamp_hms() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

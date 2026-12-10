@@ -1,17 +1,19 @@
 use crate::config::AccentColor;
 use crate::ui::theme::{
-    accent_palette, series_color, BORDER_GRID, BORDER_SUBTLE, MONO, TEXT_MUTED,
+    accent_palette, series_color_for_name, BORDER_GRID, BORDER_SUBTLE, MONO, TEXT_MUTED,
 };
+use iced::alignment::Horizontal;
 use iced::mouse;
 use iced::widget::canvas::path::Builder;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Cache, Geometry, Path, Stroke, Text};
 use iced::{color, Color, Point, Rectangle, Renderer, Size, Theme};
 
-pub struct QLogoMark {
+pub struct QLogoMark<'a> {
     pub accent: AccentColor,
+    pub cache: &'a Cache,
 }
 
-impl<Message> canvas::Program<Message> for QLogoMark {
+impl<Message> canvas::Program<Message> for QLogoMark<'_> {
     type State = ();
 
     fn draw(
@@ -22,89 +24,144 @@ impl<Message> canvas::Program<Message> for QLogoMark {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let s = bounds.width.min(bounds.height);
-        if s < 8.0 {
-            return vec![frame.into_geometry()];
-        }
-        let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.5;
-        let pal = accent_palette(self.accent);
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let s = bounds.width.min(bounds.height);
+            if s < 8.0 {
+                return;
+            }
+            let cx = bounds.width * 0.5;
+            let cy = bounds.height * 0.5;
+            let pal = accent_palette(self.accent);
 
-        // Obsidian rounded badge
-        let badge = Path::rounded_rectangle(
-            Point::new(0.5, 0.5),
-            Size::new(s - 1.0, s - 1.0),
-            (s * 0.22).into(),
-        );
-        frame.fill(&badge, color!(0x09090D));
-        frame.stroke(
-            &badge,
-            Stroke::default().with_color(pal.border_dim).with_width(1.2),
-        );
+            let badge = Path::rounded_rectangle(
+                Point::new(0.5, 0.5),
+                Size::new(s - 1.0, s - 1.0),
+                (s * 0.22).into(),
+            );
+            frame.fill(&badge, color!(0x09090D));
+            frame.stroke(
+                &badge,
+                Stroke::default().with_color(pal.border_dim).with_width(1.2),
+            );
 
-        // Dynamic-accent Q ring + tail
-        let ring = Path::circle(Point::new(cx, cy), s * 0.26);
-        frame.stroke(
-            &ring,
-            Stroke::default()
-                .with_color(pal.main)
-                .with_width((s * 0.16).max(2.2)),
-        );
-        let tail = Path::line(
-            Point::new(cx + s * 0.06, cy + s * 0.06),
-            Point::new(cx + s * 0.28, cy + s * 0.28),
-        );
-        frame.stroke(
-            &tail,
-            Stroke::default()
-                .with_color(pal.light)
-                .with_width((s * 0.15).max(2.0)),
-        );
+            let ring = Path::circle(Point::new(cx, cy), s * 0.26);
+            frame.stroke(
+                &ring,
+                Stroke::default()
+                    .with_color(pal.main)
+                    .with_width((s * 0.16).max(2.2)),
+            );
+            let tail = Path::line(
+                Point::new(cx + s * 0.06, cy + s * 0.06),
+                Point::new(cx + s * 0.28, cy + s * 0.28),
+            );
+            frame.stroke(
+                &tail,
+                Stroke::default()
+                    .with_color(pal.light)
+                    .with_width((s * 0.15).max(2.0)),
+            );
+        });
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 }
 
-pub struct ThroughputChart {
+pub struct ThroughputChart<'a> {
     pub accent: AccentColor,
-    pub total_rx_history: Vec<f32>,
-    pub adapter_histories: Vec<Vec<f32>>,
+    pub total_rx_history: &'a [f32],
+    pub adapter_series: &'a [(String, Vec<f32>)],
     pub display_peak_bps: f32,
+    /// Sub-sample horizontal scroll progress `0.0..=1.0` since the latest 250ms sample arrived.
+    pub scroll_phase: f32,
+    pub cache: &'a Cache,
 }
 
-fn push_catmull_rom(b: &mut Builder, pts: &[Point], y_min: f32, y_max: f32) {
+/// Fritsch-Carlson monotone cubic Hermite spline: silky-smooth curves that NEVER overshoot
+/// local peaks or dip below zero when throughput drops sharply.
+fn push_monotone_cubic(b: &mut Builder, pts: &[Point], y_min: f32, y_max: f32) {
     let n = pts.len();
+    if n < 2 {
+        return;
+    }
+    if n == 2 {
+        b.line_to(pts[1]);
+        return;
+    }
+
+    let mut dxs = vec![0.0f32; n - 1];
+    let mut slopes = vec![0.0f32; n - 1];
     for i in 0..(n - 1) {
-        let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
+        let dx = (pts[i + 1].x - pts[i].x).max(0.001);
+        dxs[i] = dx;
+        slopes[i] = (pts[i + 1].y - pts[i].y) / dx;
+    }
+
+    let mut tangents = vec![0.0f32; n];
+    tangents[0] = slopes[0];
+    tangents[n - 1] = slopes[n - 2];
+    for i in 1..(n - 1) {
+        let m0 = slopes[i - 1];
+        let m1 = slopes[i];
+        if m0 * m1 <= 0.0 {
+            tangents[i] = 0.0;
+        } else {
+            let w0 = 2.0 * dxs[i] + dxs[i - 1];
+            let w1 = dxs[i] + 2.0 * dxs[i - 1];
+            tangents[i] = (w0 + w1) / (w0 / m0 + w1 / m1);
+        }
+    }
+
+    for i in 0..(n - 1) {
+        let dx = dxs[i];
+        let third = dx / 3.0;
         let p1 = pts[i];
         let p2 = pts[i + 1];
-        let p3 = if i + 2 < n { pts[i + 2] } else { pts[n - 1] };
-        let c1 = Point::new(
-            p1.x + (p2.x - p0.x) / 6.0,
-            (p1.y + (p2.y - p0.y) / 6.0).clamp(y_min, y_max),
-        );
+        let c1 = Point::new(p1.x + third, (p1.y + tangents[i] * third).clamp(y_min, y_max));
         let c2 = Point::new(
-            p2.x - (p3.x - p1.x) / 6.0,
-            (p2.y - (p3.y - p1.y) / 6.0).clamp(y_min, y_max),
+            p2.x - third,
+            (p2.y - tangents[i + 1] * third).clamp(y_min, y_max),
         );
         b.bezier_curve_to(c1, c2, p2);
     }
+}
+
+/// Snaps peak ceiling to clean human-readable 1-2-5 steps so Y-axis labels stay crisp & steady.
+pub fn nice_peak_bps(raw_max_bps: f32) -> f32 {
+    const MB: f32 = 1024.0 * 1024.0;
+    let mbs = (raw_max_bps * 1.15 / MB).max(1.0);
+    let exp = mbs.log10().floor();
+    let base = 10.0f32.powf(exp);
+    let norm = mbs / base;
+    let step = if norm <= 1.0 {
+        1.0
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 2.5 {
+        2.5
+    } else if norm <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    step * base * MB
 }
 
 fn format_axis_mbs(bps: f32) -> String {
     let mbs = bps / (1024.0 * 1024.0);
     if mbs >= 10.0 {
         format!("{mbs:.0} MB/s")
-    } else if mbs >= 1.0 {
+    } else if mbs >= 0.99 {
         format!("{mbs:.1} MB/s")
+    } else if bps < 512.0 {
+        "0".to_string()
     } else {
         let kbs = bps / 1024.0;
         format!("{kbs:.0} KB/s")
     }
 }
 
-impl<Message> canvas::Program<Message> for ThroughputChart {
+impl<Message> canvas::Program<Message> for ThroughputChart<'_> {
     type State = ();
 
     fn draw(
@@ -115,115 +172,117 @@ impl<Message> canvas::Program<Message> for ThroughputChart {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        if w < 40.0 || h < 40.0 {
-            return vec![frame.into_geometry()];
-        }
-
-        let pal = accent_palette(self.accent);
-        let pad_left = 64.0;
-        let pad_right = 10.0;
-        let pad_top = 12.0;
-        let pad_bottom = 14.0;
-        let plot_w = (w - pad_left - pad_right).max(10.0);
-        let plot_h = (h - pad_top - pad_bottom).max(10.0);
-        let base_y = pad_top + plot_h;
-
-        // Matte obsidian plot backdrop
-        frame.fill_rectangle(
-            Point::new(pad_left, pad_top),
-            Size::new(plot_w, plot_h),
-            color!(0x09090C),
-        );
-
-        let raw_max = self
-            .total_rx_history
-            .iter()
-            .copied()
-            .chain(self.adapter_histories.iter().flat_map(|h| h.iter().copied()))
-            .fold(0.0f32, f32::max);
-
-        // 1.0 MB/s minimum floor so idle charts stay calm and locked to MB/s.
-        let min_scale_bps: f32 = 1024.0 * 1024.0;
-        let peak_bps = self.display_peak_bps.max(raw_max * 1.15).max(min_scale_bps);
-
-        let grid_steps = 4usize;
-        for i in 0..=grid_steps {
-            let frac = i as f32 / grid_steps as f32;
-            let y = pad_top + plot_h * (1.0 - frac);
-            let grid_line = Path::line(Point::new(pad_left, y), Point::new(pad_left + plot_w, y));
-            frame.stroke(
-                &grid_line,
-                Stroke::default().with_color(BORDER_GRID).with_width(1.0),
-            );
-
-            let label = format_axis_mbs(peak_bps * frac);
-            frame.fill_text(Text {
-                content: label,
-                position: Point::new(2.0, y - 6.0),
-                color: TEXT_MUTED,
-                size: 10.0.into(),
-                font: MONO,
-                ..Default::default()
-            });
-        }
-
-        let map_points = |vals: &[f32]| -> Vec<Point> {
-            let step_x = plot_w / (vals.len() - 1) as f32;
-            vals.iter()
-                .enumerate()
-                .map(|(i, &val)| {
-                    let x = pad_left + i as f32 * step_x;
-                    let y = pad_top + plot_h * (1.0 - (val / peak_bps).clamp(0.0, 1.0));
-                    Point::new(x, y)
-                })
-                .collect()
-        };
-
-        // Combined RX filled area + smooth Bezier curve
-        if self.total_rx_history.len() >= 2 {
-            let pts = map_points(&self.total_rx_history);
-            let area = Path::new(|b| {
-                b.move_to(Point::new(pts[0].x, base_y));
-                b.line_to(pts[0]);
-                push_catmull_rom(b, &pts, pad_top, base_y);
-                b.line_to(Point::new(pts[pts.len() - 1].x, base_y));
-                b.close();
-            });
-            frame.fill(&area, Color { a: 0.15, ..pal.main });
-
-            let line = Path::new(|b| {
-                b.move_to(pts[0]);
-                push_catmull_rom(b, &pts, pad_top, base_y);
-            });
-            frame.stroke(
-                &line,
-                Stroke::default().with_color(pal.main).with_width(2.0),
-            );
-        }
-
-        // Per-adapter smooth Bezier curves
-        for (idx, hist) in self.adapter_histories.iter().enumerate() {
-            if hist.len() < 2 {
-                continue;
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
+            if w < 40.0 || h < 40.0 {
+                return;
             }
-            let c = series_color(self.accent, idx);
-            let pts = map_points(hist);
-            let line = Path::new(|b| {
-                b.move_to(pts[0]);
-                push_catmull_rom(b, &pts, pad_top, base_y);
+
+            let pal = accent_palette(self.accent);
+            let pad_left = 68.0;
+            let pad_right = 10.0;
+            let pad_top = 12.0;
+            let pad_bottom = 14.0;
+            let plot_w = (w - pad_left - pad_right).max(10.0);
+            let plot_h = (h - pad_top - pad_bottom).max(10.0);
+            let base_y = pad_top + plot_h;
+
+            // Matte obsidian plot backdrop
+            frame.fill_rectangle(
+                Point::new(pad_left, pad_top),
+                Size::new(plot_w, plot_h),
+                color!(0x09090C),
+            );
+
+            let min_scale_bps: f32 = 1024.0 * 1024.0;
+            let peak_bps = self.display_peak_bps.max(min_scale_bps);
+
+            let grid_steps = 4usize;
+            for i in 0..=grid_steps {
+                let frac = i as f32 / grid_steps as f32;
+                let y = pad_top + plot_h * (1.0 - frac);
+                let grid_line =
+                    Path::line(Point::new(pad_left, y), Point::new(pad_left + plot_w, y));
+                frame.stroke(
+                    &grid_line,
+                    Stroke::default().with_color(BORDER_GRID).with_width(1.0),
+                );
+
+                let label = format_axis_mbs(peak_bps * frac);
+                frame.fill_text(Text {
+                    content: label,
+                    position: Point::new(pad_left - 8.0, y - 5.5),
+                    color: TEXT_MUTED,
+                    size: 10.0.into(),
+                    font: MONO,
+                    align_x: Horizontal::Right.into(),
+                    ..Default::default()
+                });
+            }
+
+            let phase = self.scroll_phase.clamp(0.0, 1.0);
+            let map_points = |vals: &[f32]| -> Vec<Point> {
+                // Horizontal phase-scroll: with N samples, draw (N - 2) intervals across plot_w
+                // so sample 0 smoothly exits off the left edge while sample N-1 glides in from
+                // the right edge — zero vertical "inchworm" morphing!
+                let visible_spans = vals.len().saturating_sub(2).max(1) as f32;
+                let step_x = plot_w / visible_spans;
+                let x_shift = phase * step_x;
+                let mut pts = Vec::with_capacity(vals.len());
+                for (i, &val) in vals.iter().enumerate() {
+                    let raw_x = pad_left + (i as f32) * step_x - x_shift;
+                    let y = pad_top + plot_h * (1.0 - (val / peak_bps).clamp(0.0, 1.0));
+                    pts.push(Point::new(raw_x, y));
+                }
+                pts
+            };
+
+            let plot_rect = Rectangle::new(Point::new(pad_left, pad_top), Size::new(plot_w, plot_h + 1.0));
+            frame.with_clip(plot_rect, |frame| {
+                // Combined RX filled area + monotone cubic curve
+                if self.total_rx_history.len() >= 2 {
+                    let pts = map_points(self.total_rx_history);
+                    let line = Path::new(|b| {
+                        b.move_to(pts[0]);
+                        push_monotone_cubic(b, &pts, pad_top, base_y);
+                    });
+                    let area = Path::new(|b| {
+                        b.move_to(Point::new(pts[0].x, base_y));
+                        b.line_to(pts[0]);
+                        push_monotone_cubic(b, &pts, pad_top, base_y);
+                        b.line_to(Point::new(pts[pts.len() - 1].x, base_y));
+                        b.close();
+                    });
+                    frame.fill(&area, Color { a: 0.14, ..pal.main });
+                    frame.stroke(
+                        &line,
+                        Stroke::default().with_color(pal.main).with_width(2.0),
+                    );
+                }
+
+                // Per-adapter monotone cubic curves with stable name-keyed colors
+                for (name, values) in self.adapter_series {
+                    if values.len() < 2 {
+                        continue;
+                    }
+                    let c = series_color_for_name(self.accent, name);
+                    let pts = map_points(values);
+                    let line = Path::new(|b| {
+                        b.move_to(pts[0]);
+                        push_monotone_cubic(b, &pts, pad_top, base_y);
+                    });
+                    frame.stroke(&line, Stroke::default().with_color(c).with_width(1.4));
+                }
             });
-            frame.stroke(&line, Stroke::default().with_color(c).with_width(1.4));
-        }
 
-        frame.fill_rectangle(
-            Point::new(pad_left, base_y),
-            Size::new(plot_w, 1.0),
-            BORDER_SUBTLE,
-        );
+            frame.fill_rectangle(
+                Point::new(pad_left, base_y),
+                Size::new(plot_w, 1.0),
+                BORDER_SUBTLE,
+            );
+        });
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 }

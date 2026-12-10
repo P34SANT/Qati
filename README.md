@@ -12,7 +12,7 @@ Qati lets you combine multiple internet connections on one Windows PC—such as 
 
 ## Easy Install (Windows 10 / 11)
 
-1. Go to the [Releases](https://github.com/P34SANT/Qati/releases) page and download **`Qati-v1.0.0-windows-x64.zip`**.
+1. Go to the [Releases](https://github.com/P34SANT/Qati/releases) page and download **`Qati-v1.0.1-windows-x64.zip`**.
 2. Extract all files into a folder (make sure **`wintun.dll`** stays in the same folder as **`qati.exe`**).
 3. Plug in your USB phones (USB tethering enabled) and/or connect to Wi-Fi.
 4. Double-click **`qati.exe`** and accept the Administrator prompt (needed only for the virtual VPN adapter; Proxy-Only mode also works without Admin).

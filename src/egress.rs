@@ -1,6 +1,6 @@
 use crate::adapter::AdapterInfo;
 use crate::scheduler::{ConnGuard, DialGuard, LinkState, Scheduler};
-use crate::telemetry::TelemetryHub;
+use crate::telemetry::{AppCounter, TelemetryHub};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -13,14 +13,22 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 pub const COPY_BUF_SIZE: usize = 256 * 1024;
+const INITIAL_COPY_BUF_SIZE: usize = 16 * 1024;
+const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const GEO_DNS_TIMEOUT: Duration = Duration::from_millis(450);
 const GEO_DNS_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct AppByteTracker {
-    pub telemetry: Arc<TelemetryHub>,
-    pub process_name: String,
-    pub adapter_name: String,
+    pub counter: Arc<AppCounter>,
+}
+
+impl AppByteTracker {
+    pub fn new(telemetry: &TelemetryHub, process_name: &str, adapter_name: &str) -> Self {
+        Self {
+            counter: telemetry.register_app_counter(process_name, adapter_name),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -52,6 +60,12 @@ fn set_unicast_if(_raw: usize, _if_index: u32) -> io::Result<()> {
 pub fn create_pinned_tcp_socket(adapter: &AdapterInfo) -> io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     let _ = socket.set_nodelay(true);
+    // Enable TCP Keepalive (20s idle, 5s interval) so silent 4G/CGNAT drops
+    // terminate cleanly instead of hanging flows at 0 B/s indefinitely.
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(5));
+    let _ = socket2::SockRef::from(&socket).set_tcp_keepalive(&ka);
 
     // if_index == 0 is reserved for synthetic loopback test adapters.
     if adapter.if_index != 0 {
@@ -65,14 +79,37 @@ pub fn create_pinned_tcp_socket(adapter: &AdapterInfo) -> io::Result<TcpSocket> 
     Ok(socket)
 }
 
+#[cfg(windows)]
+fn disable_udp_connreset(raw: std::os::windows::io::RawSocket) {
+    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET};
+    let mut disable: u32 = 0; // FALSE
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            raw as _,
+            SIO_UDP_CONNRESET,
+            &mut disable as *mut u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
 pub fn create_pinned_udp_socket(adapter: &AdapterInfo) -> io::Result<UdpSocket> {
     let std_sock = std::net::UdpSocket::bind(SocketAddrV4::new(adapter.ipv4, 0))?;
     std_sock.set_nonblocking(true)?;
     let sock = UdpSocket::from_std(std_sock)?;
-    if adapter.if_index != 0 {
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawSocket;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        // Prevent ICMP Port Unreachable from turning recv_from() into WSAECONNRESET (10054)
+        // and killing UDP ASSOCIATE / DNS reader tasks.
+        disable_udp_connreset(sock.as_raw_socket());
+        if adapter.if_index != 0 {
             set_unicast_if(sock.as_raw_socket(), adapter.if_index)?;
         }
     }
@@ -211,16 +248,29 @@ impl PinnedDnsResolver {
                     let sock = create_pinned_udp_socket(&adapter_clone).ok()?;
                     let dst = SocketAddr::V4(SocketAddrV4::new(dns_ip, 53));
                     sock.send_to(&query, dst).await.ok()?;
-                    let mut buf = [0u8; 512];
-                    let (n, _) = timeout(GEO_DNS_TIMEOUT, sock.recv_from(&mut buf))
-                        .await
-                        .ok()?
-                        .ok()?;
-                    let ips: Vec<Ipv4Addr> = parse_all_a_responses(&buf[..n], txid)
-                        .into_iter()
-                        .filter(|ip| is_public_ipv4(*ip))
-                        .collect();
-                    (!ips.is_empty()).then_some(ips)
+                    let mut buf = [0u8; 4096];
+                    let deadline = Instant::now() + GEO_DNS_TIMEOUT;
+                    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                        let Ok(Ok((n, _))) = timeout(rem, sock.recv_from(&mut buf)).await else {
+                            break;
+                        };
+                        if n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+                            continue;
+                        }
+                        let raw_ips = parse_all_a_responses(&buf[..n], txid);
+                        let ips: Vec<Ipv4Addr> =
+                            raw_ips.iter().copied().filter(|ip| is_public_ipv4(*ip)).collect();
+                        if !ips.is_empty() {
+                            return Some(ips);
+                        }
+                        // If DPI injected a forged private/sinkhole IP (e.g. 10.10.34.x), keep
+                        // listening on the same socket until `deadline` for the real response.
+                        if !raw_ips.is_empty() {
+                            continue;
+                        }
+                        break;
+                    }
+                    None
                 });
             }
             let mut found = Vec::new();
@@ -233,32 +283,48 @@ impl PinnedDnsResolver {
             }
             found
         } else {
-            let txid = self.next_txid.fetch_add(1, Relaxed);
-            let query = build_a_query(txid, &lower)?;
             let sock = create_pinned_udp_socket(adapter).ok()?;
 
             let mut servers = adapter.dns_servers.clone();
-            if servers.is_empty() {
-                servers.push(Ipv4Addr::new(1, 1, 1, 1));
-                servers.push(Ipv4Addr::new(8, 8, 8, 8));
+            for fallback in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)] {
+                if !servers.contains(&fallback) {
+                    servers.push(fallback);
+                }
             }
 
-            let mut buf = [0u8; 512];
+            let mut buf = [0u8; 4096];
             let mut found = Vec::new();
-            for dns_ip in servers.into_iter().take(2) {
+            for dns_ip in servers.into_iter().take(4) {
+                let txid = self.next_txid.fetch_add(1, Relaxed);
+                let Some(query) = build_a_query(txid, &lower) else {
+                    break;
+                };
                 let dst = SocketAddr::V4(SocketAddrV4::new(dns_ip, 53));
                 if sock.send_to(&query, dst).await.is_err() {
                     continue;
                 }
-                if let Ok(Ok((n, _))) = timeout(GEO_DNS_TIMEOUT, sock.recv_from(&mut buf)).await {
-                    let ips: Vec<Ipv4Addr> = parse_all_a_responses(&buf[..n], txid)
-                        .into_iter()
-                        .filter(|ip| is_public_ipv4(*ip))
-                        .collect();
+                let deadline = Instant::now() + GEO_DNS_TIMEOUT;
+                while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                    let Ok(Ok((n, _))) = timeout(rem, sock.recv_from(&mut buf)).await else {
+                        break;
+                    };
+                    if n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+                        continue;
+                    }
+                    let raw_ips = parse_all_a_responses(&buf[..n], txid);
+                    let ips: Vec<Ipv4Addr> =
+                        raw_ips.iter().copied().filter(|ip| is_public_ipv4(*ip)).collect();
                     if !ips.is_empty() {
                         found = ips;
                         break;
                     }
+                    if !raw_ips.is_empty() {
+                        continue;
+                    }
+                    break;
+                }
+                if !found.is_empty() {
+                    break;
                 }
             }
             found
@@ -502,47 +568,47 @@ pub async fn resolve_ipv4_target(target: &DialTarget) -> io::Result<SocketAddr> 
 async fn dial_single_with_fallback(
     adapter: &AdapterInfo,
     dial_addr: SocketAddr,
-    fallback_addr: SocketAddr,
+    fallback_addr: Option<SocketAddr>,
     connect_timeout: Duration,
 ) -> io::Result<(TcpStream, u64)> {
+    let has_fallback = fallback_addr.is_some_and(|fb| fb != dial_addr);
+    let primary_timeout = if has_fallback {
+        connect_timeout
+            .mul_f32(0.65)
+            .max(Duration::from_millis(800))
+            .min(connect_timeout)
+    } else {
+        connect_timeout
+    };
     let start = Instant::now();
     let sock = create_pinned_tcp_socket(adapter)?;
-    match timeout(connect_timeout, sock.connect(dial_addr)).await {
+    let primary_err = match timeout(primary_timeout, sock.connect(dial_addr)).await {
         Ok(Ok(stream)) => {
             let _ = stream.set_nodelay(true);
-            return Ok((stream, start.elapsed().as_millis() as u64));
+            return Ok((stream, start.elapsed().as_millis().max(1) as u64));
         }
-        Ok(Err(e)) => {
-            if dial_addr != fallback_addr {
-                let fb_start = Instant::now();
-                if let Ok(fb_sock) = create_pinned_tcp_socket(adapter) {
-                    if let Ok(Ok(stream)) =
-                        timeout(connect_timeout, fb_sock.connect(fallback_addr)).await
-                    {
-                        let _ = stream.set_nodelay(true);
-                        return Ok((stream, fb_start.elapsed().as_millis() as u64));
-                    }
+        Ok(Err(e)) => e,
+        Err(_) => io::Error::new(io::ErrorKind::TimedOut, "connect timed out"),
+    };
+
+    if let Some(fb_addr) = fallback_addr {
+        if fb_addr != dial_addr {
+            let rem = connect_timeout
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(600));
+            let fb_start = Instant::now();
+            if let Ok(fb_sock) = create_pinned_tcp_socket(adapter) {
+                if let Ok(Ok(stream)) = timeout(rem, fb_sock.connect(fb_addr)).await {
+                    let _ = stream.set_nodelay(true);
+                    return Ok((stream, fb_start.elapsed().as_millis().max(1) as u64));
                 }
             }
-            return Err(e);
-        }
-        Err(_) => {
-            if dial_addr != fallback_addr {
-                let fb_start = Instant::now();
-                if let Ok(fb_sock) = create_pinned_tcp_socket(adapter) {
-                    if let Ok(Ok(stream)) =
-                        timeout(connect_timeout, fb_sock.connect(fallback_addr)).await
-                    {
-                        let _ = stream.set_nodelay(true);
-                        return Ok((stream, fb_start.elapsed().as_millis() as u64));
-                    }
-                }
-            }
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
         }
     }
+    Err(primary_err)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn dial_tcp_with_racing(
     target: &DialTarget,
     candidates: Vec<Arc<LinkState>>,
@@ -554,6 +620,34 @@ pub async fn dial_tcp_with_racing(
     parallel_dns_race: bool,
     cdn_edge_scoring: bool,
 ) -> io::Result<(TcpStream, Arc<LinkState>)> {
+    dial_tcp_with_racing_reserved(
+        target,
+        candidates,
+        scheduler,
+        race_delay,
+        connect_timeout,
+        sni_host,
+        dns,
+        parallel_dns_race,
+        cdn_edge_scoring,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_tcp_with_racing_reserved(
+    target: &DialTarget,
+    candidates: Vec<Arc<LinkState>>,
+    scheduler: &Arc<Scheduler>,
+    race_delay: Duration,
+    connect_timeout: Duration,
+    sni_host: Option<&str>,
+    dns: Option<&Arc<PinnedDnsResolver>>,
+    parallel_dns_race: bool,
+    cdn_edge_scoring: bool,
+    pre_reserved: Option<&Arc<LinkState>>,
+) -> io::Result<(TcpStream, Arc<LinkState>)> {
     if candidates.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NetworkUnreachable,
@@ -561,73 +655,174 @@ pub async fn dial_tcp_with_racing(
         ));
     }
 
-    let fallback_addr = resolve_ipv4_target(target).await?;
-    let use_geo_dns = (matches!(target, DialTarget::HostPort(_, _))
-        || parallel_dns_race
-        || cdn_edge_scoring)
-        && is_routable_ipv4(fallback_addr.ip())
-        && !is_private_or_cgnat(fallback_addr.ip());
-
-    let host_owned = if use_geo_dns {
-        match (sni_host, target) {
-            (Some(h), _) => Some(h.to_string()),
-            (None, DialTarget::HostPort(h, _)) if h.parse::<Ipv4Addr>().is_err() => Some(h.clone()),
-            _ => None,
-        }
+    // Ensure burst callers see an active reservation immediately even before async DNS runs.
+    let _entry_guard = if pre_reserved.is_none() {
+        candidates.first().cloned().map(DialGuard::acquire)
     } else {
         None
     };
 
+    // For HostPort targets (SOCKS5/HTTP proxy), do NOT block 6s on OS DNS before racing:
+    // if the primary OS interface is down or returns a poisoned private IP (10.10.34.x),
+    // each adapter resolves independently via PinnedDnsResolver.
+    let (dst_port, mut fallback_addr, host_owned): (u16, Option<SocketAddr>, Option<String>) =
+        match target {
+            DialTarget::Addr(addr) => {
+                let use_geo_dns = (parallel_dns_race || cdn_edge_scoring)
+                    && is_routable_ipv4(addr.ip())
+                    && !is_private_or_cgnat(addr.ip());
+                let host = if use_geo_dns {
+                    sni_host.map(|h| h.to_string())
+                } else {
+                    None
+                };
+                (addr.port(), Some(*addr), host)
+            }
+            DialTarget::HostPort(host, port) => {
+                if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                    let addr = SocketAddr::V4(SocketAddrV4::new(ip, *port));
+                    let use_geo_dns = (parallel_dns_race || cdn_edge_scoring)
+                        && is_routable_ipv4(addr.ip())
+                        && !is_private_or_cgnat(addr.ip());
+                    (
+                        *port,
+                        Some(addr),
+                        if use_geo_dns {
+                            sni_host.map(|h| h.to_string())
+                        } else {
+                            None
+                        },
+                    )
+                } else {
+                    // Quick non-blocking peek at OS cache/hosts for local/loopback names,
+                    // without stalling failover when primary DNS is down.
+                    let quick_os = timeout(
+                        Duration::from_millis(200),
+                        resolve_ipv4_target(target),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                    let use_pinned = dns.is_some()
+                        && candidates.iter().any(|c| c.info.if_index != 0);
+                    if !use_pinned && quick_os.is_none() {
+                        let resolved = resolve_ipv4_target(target).await?;
+                        (*port, Some(resolved), None)
+                    } else {
+                        let h = sni_host
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| host.clone());
+                        (*port, quick_os, Some(h))
+                    }
+                }
+            }
+        };
+
+    // If OS DNS returned a poisoned sinkhole IP (e.g. 10.10.34.35), don't treat it as a valid fallback
+    // when we have a hostname we can resolve via PinnedDnsResolver.
+    if host_owned.is_some() && dns.is_some() {
+        if let Some(SocketAddr::V4(v4)) = fallback_addr {
+            let o = v4.ip().octets();
+            if o[0] == 10 && o[1] == 10 && o[2] == 34 {
+                fallback_addr = None;
+            }
+        }
+    }
+
+    let dst_ipv4 = match fallback_addr {
+        Some(SocketAddr::V4(v4)) => *v4.ip(),
+        _ => Ipv4Addr::UNSPECIFIED,
+    };
+    let candidates = scheduler
+        .autopilot()
+        .prioritize_for_destination(candidates, dst_ipv4);
+
+    let reserved_ptr = pre_reserved.or_else(|| candidates.first());
+
     if candidates.len() == 1 {
         let link = candidates[0].clone();
-        let dial_addr = match (host_owned, dns) {
-            (Some(h), Some(resolver)) => resolver
-                .resolve_best_for_adapter(&h, &link.info, parallel_dns_race, cdn_edge_scoring)
-                .await
-                .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, fallback_addr.port())))
-                .unwrap_or(fallback_addr),
-            _ => fallback_addr,
+        let _dial_guard = if reserved_ptr.is_some_and(|r| Arc::ptr_eq(r, &link)) {
+            None
+        } else {
+            Some(DialGuard::acquire(link.clone()))
         };
-        match dial_single_with_fallback(&link.info, dial_addr, fallback_addr, connect_timeout).await {
+        let resolved_ip = match (host_owned.as_deref(), dns) {
+            (Some(h), Some(resolver)) => {
+                resolver
+                    .resolve_best_for_adapter(h, &link.info, parallel_dns_race, cdn_edge_scoring)
+                    .await
+            }
+            _ => None,
+        };
+        let dial_addr = match (resolved_ip, fallback_addr) {
+            (Some(ip), _) => SocketAddr::V4(SocketAddrV4::new(ip, dst_port)),
+            (None, Some(fb)) => fb,
+            (None, None) => resolve_ipv4_target(target).await?,
+        };
+        let eff_dst_ip = match dial_addr {
+            SocketAddr::V4(v4) => *v4.ip(),
+            SocketAddr::V6(_) => dst_ipv4,
+        };
+        match dial_single_with_fallback(&link.info, dial_addr, fallback_addr, connect_timeout).await
+        {
             Ok((stream, rtt_ms)) => {
                 scheduler.record_connect_success(&link, rtt_ms);
+                scheduler.autopilot().record_dest_success(&link, eff_dst_ip);
                 return Ok((stream, link));
             }
             Err(e) => {
-                scheduler.record_connect_failure(&link);
+                scheduler
+                    .autopilot()
+                    .record_dial_failure(&link, eff_dst_ip, false, false);
                 return Err(e);
             }
         }
     }
 
-    let mut set: JoinSet<Result<(TcpStream, Arc<LinkState>, u64), (Arc<LinkState>, io::Error)>> =
-        JoinSet::new();
+    let mut set: JoinSet<
+        Result<(TcpStream, Arc<LinkState>, u64, Ipv4Addr), (Arc<LinkState>, io::Error)>,
+    > = JoinSet::new();
     let mut next_idx = 0usize;
     let mut last_err: Option<io::Error> = None;
-    let dst_port = fallback_addr.port();
+    let mut failed_links: Vec<Arc<LinkState>> = Vec::new();
+    let target_cloned = target.clone();
 
     let spawn_one = |set: &mut JoinSet<_>, link: Arc<LinkState>| {
         let h_opt = host_owned.clone();
         let dns_opt = dns.cloned();
+        let t_clone = target_cloned.clone();
+        let already_guarded = reserved_ptr.is_some_and(|r| Arc::ptr_eq(r, &link));
         set.spawn(async move {
-            let dial_addr = match (h_opt, dns_opt) {
+            let _dial_guard = if already_guarded {
+                None
+            } else {
+                Some(DialGuard::acquire(link.clone()))
+            };
+            let resolved_ip = match (h_opt, dns_opt) {
                 (Some(h), Some(resolver)) => {
-                    if let Some(ip) = resolver
+                    resolver
                         .resolve_best_for_adapter(&h, &link.info, parallel_dns_race, cdn_edge_scoring)
                         .await
-                    {
-                        SocketAddr::V4(SocketAddrV4::new(ip, dst_port))
-                    } else {
-                        fallback_addr
-                    }
                 }
-                _ => fallback_addr,
+                _ => None,
+            };
+            let dial_addr = match (resolved_ip, fallback_addr) {
+                (Some(ip), _) => SocketAddr::V4(SocketAddrV4::new(ip, dst_port)),
+                (None, Some(fb)) => fb,
+                (None, None) => match resolve_ipv4_target(&t_clone).await {
+                    Ok(a) => a,
+                    Err(e) => return Err((link, e)),
+                },
+            };
+            let eff_ip = match dial_addr {
+                SocketAddr::V4(v4) => *v4.ip(),
+                SocketAddr::V6(_) => dst_ipv4,
             };
 
             match dial_single_with_fallback(&link.info, dial_addr, fallback_addr, connect_timeout)
                 .await
             {
-                Ok((stream, rtt_ms)) => Ok((stream, link, rtt_ms)),
+                Ok((stream, rtt_ms)) => Ok((stream, link, rtt_ms, eff_ip)),
                 Err(e) => Err((link, e)),
             }
         });
@@ -638,24 +833,28 @@ pub async fn dial_tcp_with_racing(
 
     loop {
         if next_idx < candidates.len() {
-            let prev_peak_rtt = candidates[next_idx - 1].peak_rtt_ms.load(Relaxed);
-            let dynamic_ms = (prev_peak_rtt.saturating_mul(5) / 2).clamp(120, 1000);
-            let stagger = race_delay
-                .min(Duration::from_millis(dynamic_ms))
-                .max(Duration::from_millis(120));
+            let stagger = scheduler
+                .autopilot()
+                .recommended_stagger(&candidates[next_idx - 1], race_delay);
             let timer = tokio::time::sleep(stagger);
             tokio::pin!(timer);
 
             tokio::select! {
                 res = set.join_next() => {
                     match res {
-                        Some(Ok(Ok((stream, link, rtt_ms)))) => {
+                        Some(Ok(Ok((stream, link, rtt_ms, eff_ip)))) => {
                             scheduler.record_connect_success(&link, rtt_ms);
+                            scheduler.autopilot().record_dest_success(&link, eff_ip);
+                            for loser in &failed_links {
+                                scheduler
+                                    .autopilot()
+                                    .record_dial_failure(loser, eff_ip, true, false);
+                            }
                             set.abort_all();
                             return Ok((stream, link));
                         }
                         Some(Ok(Err((link, err)))) => {
-                            scheduler.record_connect_failure(&link);
+                            failed_links.push(link);
                             last_err = Some(err);
                             if next_idx < candidates.len() {
                                 spawn_one(&mut set, candidates[next_idx].clone());
@@ -675,13 +874,19 @@ pub async fn dial_tcp_with_racing(
             }
         } else {
             match set.join_next().await {
-                Some(Ok(Ok((stream, link, rtt_ms)))) => {
+                Some(Ok(Ok((stream, link, rtt_ms, eff_ip)))) => {
                     scheduler.record_connect_success(&link, rtt_ms);
+                    scheduler.autopilot().record_dest_success(&link, eff_ip);
+                    for loser in &failed_links {
+                        scheduler
+                            .autopilot()
+                            .record_dial_failure(loser, eff_ip, true, false);
+                    }
                     set.abort_all();
                     return Ok((stream, link));
                 }
                 Some(Ok(Err((link, err)))) => {
-                    scheduler.record_connect_failure(&link);
+                    failed_links.push(link);
                     last_err = Some(err);
                 }
                 Some(Err(join_err)) => {
@@ -690,6 +895,13 @@ pub async fn dial_tcp_with_racing(
                 None => break,
             }
         }
+    }
+
+    // All adapters failed the exact same destination IP -> destination fault, NOT an adapter outage.
+    for loser in &failed_links {
+        scheduler
+            .autopilot()
+            .record_dial_failure(loser, dst_ipv4, false, true);
     }
 
     Err(last_err.unwrap_or_else(|| {
@@ -712,21 +924,45 @@ where
     L: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
 {
+    let (lr, lw) = tokio::io::split(local);
+    let (rr, rw) = tokio::io::split(remote);
+    copy_split_counted(lr, lw, rr, rw, link, dial_guard, app_tracker, edge_feedback).await
+}
+
+/// Lock-free bidirectional copy over independently split read/write halves
+/// (avoids `tokio::io::BiLock` mutex contention on hot TUN and TCP streams).
+#[allow(clippy::too_many_arguments)]
+pub async fn copy_split_counted<LR, LW, RR, RW>(
+    mut lr: LR,
+    mut lw: LW,
+    mut rr: RR,
+    mut rw: RW,
+    link: Arc<LinkState>,
+    dial_guard: Option<DialGuard>,
+    app_tracker: Option<AppByteTracker>,
+    edge_feedback: Option<(Arc<PinnedDnsResolver>, Ipv4Addr)>,
+) -> io::Result<(u64, u64)>
+where
+    LR: AsyncRead + Unpin,
+    LW: AsyncWrite + Unpin,
+    RR: AsyncRead + Unpin,
+    RW: AsyncWrite + Unpin,
+{
     let guard = Arc::new(ConnGuard::acquire(link.clone()));
     drop(dial_guard);
 
     let flow_start = Instant::now();
     let total_moved = Arc::new(AtomicU64::new(0));
-    let (mut lr, mut lw) = tokio::io::split(local);
-    let (mut rr, mut rw) = tokio::io::split(remote);
+    let tx_total = Arc::new(AtomicU64::new(0));
+    let rx_total = Arc::new(AtomicU64::new(0));
 
     let tx_link = link.clone();
     let tx_guard = guard.clone();
     let tx_moved = total_moved.clone();
     let tx_tracker = app_tracker.clone();
+    let tx_bytes_out = tx_total.clone();
     let up_fut = async move {
-        let mut buf = vec![0u8; COPY_BUF_SIZE];
-        let mut total = 0u64;
+        let mut buf = vec![0u8; INITIAL_COPY_BUF_SIZE];
         loop {
             let n = lr.read(&mut buf).await?;
             if n == 0 {
@@ -735,26 +971,29 @@ where
             }
             rw.write_all(&buf[..n]).await?;
             let n64 = n as u64;
-            total += n64;
+            tx_bytes_out.fetch_add(n64, Relaxed);
             tx_link.add_tx_bytes(n64);
             if let Some(ref tr) = tx_tracker {
-                tr.telemetry
-                    .record_app_bytes(&tr.process_name, &tr.adapter_name, 0, n64);
+                tr.counter.add_tx(n64);
             }
             if tx_moved.fetch_add(n64, Relaxed) + n64 >= 64 * 1024 {
                 tx_guard.mark_bulk();
             }
+            if n == buf.len() && buf.len() < COPY_BUF_SIZE {
+                let next_len = (buf.len() * 2).min(COPY_BUF_SIZE);
+                buf.resize(next_len, 0);
+            }
         }
-        Ok::<u64, io::Error>(total)
+        Ok::<(), io::Error>(())
     };
 
     let rx_link = link.clone();
     let rx_guard = guard.clone();
     let rx_moved = total_moved;
     let rx_tracker = app_tracker;
+    let rx_bytes_out = rx_total.clone();
     let down_fut = async move {
-        let mut buf = vec![0u8; COPY_BUF_SIZE];
-        let mut total = 0u64;
+        let mut buf = vec![0u8; INITIAL_COPY_BUF_SIZE];
         loop {
             let n = rr.read(&mut buf).await?;
             if n == 0 {
@@ -763,36 +1002,68 @@ where
             }
             lw.write_all(&buf[..n]).await?;
             let n64 = n as u64;
-            total += n64;
+            rx_bytes_out.fetch_add(n64, Relaxed);
             rx_link.add_rx_bytes(n64);
             if let Some(ref tr) = rx_tracker {
-                tr.telemetry
-                    .record_app_bytes(&tr.process_name, &tr.adapter_name, n64, 0);
+                tr.counter.add_rx(n64);
             }
             if rx_moved.fetch_add(n64, Relaxed) + n64 >= 64 * 1024 {
                 rx_guard.mark_bulk();
             }
-        }
-        Ok::<u64, io::Error>(total)
-    };
-
-    let (up_res, down_res) = tokio::join!(up_fut, down_fut);
-    let result = match (up_res, down_res) {
-        (Ok(tx), Ok(rx)) => Ok((tx, rx)),
-        (Ok(tx), Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => Ok((tx, 0)),
-        (Err(e), Ok(rx)) if e.kind() == io::ErrorKind::ConnectionReset => Ok((0, rx)),
-        (Err(e), _) | (_, Err(e)) => Err(e),
-    };
-
-    if let Ok((tx, rx)) = result {
-        let sum = tx + rx;
-        let secs = flow_start.elapsed().as_secs_f64();
-        if sum >= 64 * 1024 && secs >= 0.10 {
-            let achieved_bps = (sum as f64 / secs) as u64;
-            link.record_bandit_reward(achieved_bps, 1.0);
-            if let Some((ref resolver, edge_ip)) = edge_feedback {
-                resolver.record_edge_throughput(link.info.if_index, edge_ip, achieved_bps);
+            if n == buf.len() && buf.len() < COPY_BUF_SIZE {
+                let next_len = (buf.len() * 2).min(COPY_BUF_SIZE);
+                buf.resize(next_len, 0);
             }
+        }
+        Ok::<(), io::Error>(())
+    };
+
+    // Propagate errors immediately across directions so a 4G CGNAT drop / server RST never
+    // leaves the peer direction parked forever at 0 B/s. On clean EOF, allow bounded half-close drain.
+    tokio::pin!(up_fut);
+    tokio::pin!(down_fut);
+    let io_res: io::Result<()> = tokio::select! {
+        res = &mut up_fut => {
+            match res {
+                Ok(()) => match timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut down_fut).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Ok(()),
+                },
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        res = &mut down_fut => {
+            match res {
+                Ok(()) => match timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut up_fut).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Ok(()),
+                },
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    let tx = tx_total.load(Relaxed);
+    let rx = rx_total.load(Relaxed);
+    let result = io_res.map(|()| (tx, rx));
+
+    let sum = tx + rx;
+    let secs = flow_start.elapsed().as_secs_f64();
+    // Cellular ramp-up protection: only feed steady-state flows into Bandit & CDN edge
+    // scoring so TCP slow-start / 4G RRC ramp-up never poisons learned link speeds.
+    let steady_sample =
+        (sum >= 512 * 1024 || secs >= 1.5) && !link.ramping_up.load(Relaxed);
+    if steady_sample && sum >= 64 * 1024 && secs >= 0.15 {
+        let achieved_bps = (sum as f64 / secs) as u64;
+        link.record_bandit_reward(achieved_bps, 1.0);
+        if let Some((ref resolver, edge_ip)) = edge_feedback {
+            resolver.record_edge_throughput(link.info.if_index, edge_ip, achieved_bps);
         }
     }
 
@@ -840,18 +1111,64 @@ pub fn conga_probe_target(adapter: &AdapterInfo) -> SocketAddr {
 }
 
 pub async fn probe_adapter_conga(adapter: &AdapterInfo, timeout_dur: Duration) -> Option<u64> {
-    let dst = conga_probe_target(adapter);
+    let deadline = Instant::now() + timeout_dur;
+    let per_step = (timeout_dur / 2).max(Duration::from_millis(250));
 
-    let sock = create_pinned_tcp_socket(adapter).ok()?;
-    let start = Instant::now();
-    match timeout(timeout_dur, sock.connect(dst)).await {
-        Ok(Ok(_)) => Some(start.elapsed().as_millis().max(1) as u64),
-        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
-            // Even a TCP RST proves round-trip reachability through the cellular tower.
-            Some(start.elapsed().as_millis().max(1) as u64)
+    // 1. Prefer lightweight UDP/53 query to carrier public DNS if present: many mobile carriers
+    //    drop TCP/53 while always answering UDP/53 on their own DNS server.
+    if let Some(&dns_ip) = adapter.dns_servers.iter().find(|&&ip| is_public_ipv4(ip)) {
+        if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            let wait = rem.min(per_step);
+            if let (Ok(sock), Some(query)) = (
+                create_pinned_udp_socket(adapter),
+                build_a_query(0xC06A, "one.one.one.one"),
+            ) {
+                let dst = SocketAddr::V4(SocketAddrV4::new(dns_ip, 53));
+                let start = Instant::now();
+                if sock.send_to(&query, dst).await.is_ok() {
+                    let mut buf = [0u8; 512];
+                    if let Ok(Ok((n, _))) = timeout(wait, sock.recv_from(&mut buf)).await {
+                        if n >= 12 {
+                            return Some(start.elapsed().as_millis().max(1) as u64);
+                        }
+                    }
+                }
+            }
         }
-        _ => None,
     }
+
+    // 2. Fallback TCP probe ladder against PUBLIC internet endpoints ONLY:
+    //    1.1.1.1:443 -> 8.8.8.8:443 -> carrier public DNS:53.
+    //    Never probe local gateway (192.168.x.1) — an offline router/phone with no WAN
+    //    would answer in 1ms and mask a dead internet connection!
+    let mut targets: Vec<SocketAddr> = vec![
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443)),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 443)),
+    ];
+    let primary = conga_probe_target(adapter);
+    if !targets.contains(&primary) {
+        targets.push(primary);
+    }
+
+    for dst in targets {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let wait = rem.min(per_step);
+        let Ok(sock) = create_pinned_tcp_socket(adapter) else {
+            continue;
+        };
+        let start = Instant::now();
+        match timeout(wait, sock.connect(dst)).await {
+            Ok(Ok(_)) => return Some(start.elapsed().as_millis().max(1) as u64),
+            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                // Even a TCP RST proves round-trip reachability through the cellular tower.
+                return Some(start.elapsed().as_millis().max(1) as u64);
+            }
+            _ => continue,
+        }
+    }
+    None
 }
 
 pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
@@ -1147,7 +1464,7 @@ mod tests {
         let (stream, _rtt) = dial_single_with_fallback(
             &adapter,
             dead_edge,
-            fallback_dst,
+            Some(fallback_dst),
             Duration::from_secs(1),
         )
         .await
@@ -1156,6 +1473,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "online test — skipped during offline verification"]
     fn live_host_pinned_tcp_socket_connects() {
         let adapters = crate::adapter::discover_adapters();
         let phys: Vec<_> = adapters.into_iter().filter(|a| !a.kind.is_virtual()).collect();

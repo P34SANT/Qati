@@ -220,6 +220,7 @@ pub struct QatiConfig {
     pub sticky_ports: Vec<u16>,
     pub minimize_to_tray: bool,
     pub force_ipv4_dns: bool,
+    pub block_quic_udp443: bool,
     pub race_delay_ms: u64,
     pub connect_timeout_ms: u64,
 }
@@ -243,6 +244,7 @@ impl Default for QatiConfig {
             sticky_ports: Vec::new(),
             minimize_to_tray: true,
             force_ipv4_dns: true,
+            block_quic_udp443: false,
             race_delay_ms: 300,
             connect_timeout_ms: 4000,
         }
@@ -260,11 +262,30 @@ impl QatiConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<Self>(&raw) {
-                return cfg;
+            match toml::from_str::<Self>(&raw) {
+                Ok(mut cfg) => {
+                    cfg.sanitize();
+                    return cfg;
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to parse {}: {e}; backing up to .bak", path.display());
+                    let bak = path.with_extension("toml.bak");
+                    let _ = fs::copy(&path, &bak);
+                }
             }
         }
         Self::default()
+    }
+
+    pub fn sanitize(&mut self) {
+        if self.proxy_port == 0 {
+            self.proxy_port = 1080;
+        }
+        self.race_delay_ms = self.race_delay_ms.clamp(50, 5000);
+        self.connect_timeout_ms = self.connect_timeout_ms.clamp(500, 30_000);
+        for pref in self.adapter_prefs.values_mut() {
+            pref.weight = pref.weight.clamp(1, 10);
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -280,12 +301,9 @@ impl QatiConfig {
         }
         let encoded = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
         fs::write(&tmp, encoded)?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path)
+        atomic_replace_file(&tmp, path)
     }
 
     pub fn normalize_whitelist_entry(name: &str) -> Option<String> {
@@ -306,6 +324,38 @@ impl QatiConfig {
             Some(format!("{exe}.exe"))
         }
     }
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(src);
+        Err(err)
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
 }
 
 #[cfg(test)]

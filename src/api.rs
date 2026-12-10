@@ -1,18 +1,21 @@
 use crate::adapter::AdapterInfo;
-use crate::config::{ExperimentalConfig, OutputMode, QatiConfig};
-use crate::egress::{dial_tcp_with_racing, DialTarget, PinnedDnsResolver};
+use crate::config::{ExperimentalConfig, OutputMode, QatiConfig, SchedulerMode};
+use crate::egress::{dial_tcp_with_racing_reserved, DialTarget, PinnedDnsResolver};
 use crate::engine::{EngineCommand, EngineHandle};
 use crate::process::RoutePolicy;
-use crate::scheduler::{ConnGuard, LinkState};
+use crate::scheduler::{now_ms, ConnGuard, DialGuard, LinkState, Scheduler};
 use crate::telemetry::{AdapterTelemetry, TelemetrySnapshot};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 /// Fluent builder for embedding [`QatiEngine`] into external Rust applications
 /// or download managers without overwriting the standalone app's `qati.toml`.
@@ -42,8 +45,15 @@ impl QatiEngineBuilder {
         self
     }
 
+    pub fn scheduler_mode(mut self, mode: SchedulerMode) -> Self {
+        self.config.scheduler_mode = mode;
+        self
+    }
+
+    /// Sets the local SOCKS5/HTTP proxy port. Passing `0` lets the OS pick an ephemeral free port
+    /// (retrievable via [`QatiEngine::start_ready`] or [`QatiEngine::proxy_addr`]).
     pub fn proxy_port(mut self, port: u16) -> Self {
-        self.config.proxy_port = port.max(1);
+        self.config.proxy_port = port;
         self
     }
 
@@ -53,6 +63,11 @@ impl QatiEngineBuilder {
         } else {
             "127.0.0.1".to_string()
         };
+        self
+    }
+
+    pub fn block_quic_udp443(mut self, block: bool) -> Self {
+        self.config.block_quic_udp443 = block;
         self
     }
 
@@ -131,9 +146,18 @@ impl QatiEngine {
         &self.handle
     }
 
-    /// Starts the configured VPN and/or local SOCKS5+HTTP proxy services.
+    /// Starts the configured VPN and/or local SOCKS5+HTTP proxy services asynchronously.
     pub fn start(&self) {
         self.handle.send(EngineCommand::Start);
+    }
+
+    /// Starts services and awaits proxy bind readiness, returning the actual bound proxy
+    /// `SocketAddr` (including OS-assigned ephemeral ports when `proxy_port(0)` was configured).
+    pub async fn start_ready(&self) -> io::Result<Option<SocketAddr>> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.send(EngineCommand::StartReady(tx));
+        rx.await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "engine orchestrator stopped"))?
     }
 
     /// Stops active VPN/proxy services while keeping the engine runtime alive.
@@ -150,8 +174,11 @@ impl QatiEngine {
         self.handle.is_running()
     }
 
-    /// Returns the local `ip:port` bind address of Qati's unified SOCKS5 + HTTP proxy.
+    /// Returns the live bound `ip:port` of Qati's unified SOCKS5 + HTTP proxy (or configured address).
     pub fn proxy_addr(&self) -> String {
+        if let Some(bound) = self.handle.actual_proxy_addr() {
+            return bound.to_string();
+        }
         let cfg = self.handle.config();
         format!("{}:{}", cfg.proxy_bind_addr, cfg.proxy_port)
     }
@@ -180,11 +207,39 @@ impl QatiEngine {
         self.handle.send(EngineCommand::SetOutputMode(mode));
     }
 
+    pub fn set_scheduler_mode(&self, mode: SchedulerMode) {
+        self.handle.send(EngineCommand::SetSchedulerMode(mode));
+    }
+
     pub fn set_adapter_enabled(&self, name: impl Into<String>, enabled: bool) {
         self.handle.send(EngineCommand::SetAdapterEnabled {
             name: name.into(),
             enabled,
         });
+    }
+
+    pub fn set_adapter_weight(&self, name: impl Into<String>, weight: u32) {
+        self.handle.send(EngineCommand::SetAdapterWeight {
+            name: name.into(),
+            weight,
+        });
+    }
+
+    pub fn set_adapter_primary(&self, name: impl Into<String>) {
+        self.handle.send(EngineCommand::SetAdapterPrimary {
+            name: name.into(),
+        });
+    }
+
+    pub fn set_adapter_cap(&self, name: impl Into<String>, cap_mb: Option<u64>) {
+        self.handle.send(EngineCommand::SetAdapterCap {
+            name: name.into(),
+            cap_mb,
+        });
+    }
+
+    pub fn reset_stats(&self) {
+        self.handle.send(EngineCommand::ResetStats);
     }
 
     pub fn set_experimental(&self, exp: ExperimentalConfig) {
@@ -203,8 +258,41 @@ impl QatiEngine {
     /// per-adapter GeoDNS/edge scoring, and staggered happy-eyeballs racing.
     /// Does not require Administrator rights, Wintun, or starting the local proxy.
     pub async fn dial_tcp(&self, host: &str, port: u16) -> io::Result<ConnectedStream> {
-        self.dial_target(DialTarget::HostPort(host.to_string(), port), Some(host))
+        self.dial_target(DialTarget::HostPort(host.to_string(), port), Some(host), &[], None)
             .await
+    }
+
+    /// Dials a hostname while excluding specific `if_index` adapters (useful for download
+    /// managers hedging/retrying a slow chunk on a *different* network adapter).
+    pub async fn dial_tcp_excluding(
+        &self,
+        host: &str,
+        port: u16,
+        exclude_if_indices: &[u32],
+    ) -> io::Result<ConnectedStream> {
+        self.dial_target(
+            DialTarget::HostPort(host.to_string(), port),
+            Some(host),
+            exclude_if_indices,
+            None,
+        )
+        .await
+    }
+
+    /// Dials a hostname pinned explicitly to a named adapter.
+    pub async fn dial_tcp_on_adapter(
+        &self,
+        adapter_name: &str,
+        host: &str,
+        port: u16,
+    ) -> io::Result<ConnectedStream> {
+        self.dial_target(
+            DialTarget::HostPort(host.to_string(), port),
+            Some(host),
+            &[],
+            Some(adapter_name),
+        )
+        .await
     }
 
     /// Dials a socket address directly across all active adapters. Pass `sni_host`
@@ -214,41 +302,63 @@ impl QatiEngine {
         addr: SocketAddr,
         sni_host: Option<&str>,
     ) -> io::Result<ConnectedStream> {
-        self.dial_target(DialTarget::Addr(addr), sni_host).await
+        self.dial_target(DialTarget::Addr(addr), sni_host, &[], None)
+            .await
     }
 
     async fn dial_target(
         &self,
         target: DialTarget,
         sni_host: Option<&str>,
+        exclude_if_indices: &[u32],
+        pin_adapter_name: Option<&str>,
     ) -> io::Result<ConnectedStream> {
-        let cfg = self.handle.config();
+        let (race_delay, connect_timeout, parallel_dns, edge_scoring) = self.handle.dial_params();
         let scheduler = self.handle.scheduler();
         let dns = self.handle.dns();
-        let (candidates, dial_guard) = scheduler.select_candidates_reserved(RoutePolicy::Combine);
+        let telemetry = self.handle.telemetry();
 
-        let dialed = dial_tcp_with_racing(
+        let mut candidates = scheduler.select_candidates(RoutePolicy::Combine);
+        if let Some(pin) = pin_adapter_name {
+            candidates.retain(|l| l.info.friendly_name.eq_ignore_ascii_case(pin));
+            if candidates.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("adapter '{pin}' not found or disabled"),
+                ));
+            }
+        } else if !exclude_if_indices.is_empty() && candidates.len() > 1 {
+            let filtered: Vec<Arc<LinkState>> = candidates
+                .iter()
+                .filter(|l| !exclude_if_indices.contains(&l.info.if_index))
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                candidates = filtered;
+            }
+        }
+
+        let dial_guard = candidates.first().cloned().map(DialGuard::acquire);
+        let reserved_ptr = dial_guard.as_ref().map(|g| g.link().clone());
+
+        let target_label = target.to_string();
+        let dial_res = dial_tcp_with_racing_reserved(
             &target,
             candidates,
             &scheduler,
-            Duration::from_millis(cfg.race_delay_ms),
-            Duration::from_millis(cfg.connect_timeout_ms),
+            race_delay,
+            connect_timeout,
             sni_host,
             Some(&dns),
-            cfg.experimental.use_parallel_dns_race(),
-            cfg.experimental.use_cdn_edge_scoring(),
+            parallel_dns,
+            edge_scoring,
+            reserved_ptr.as_ref(),
         )
         .await;
+        drop(dial_guard);
+        let (stream, link) = dial_res?;
 
-        let (stream, link) = match dialed {
-            Ok(ok) => ok,
-            Err(e) => {
-                drop(dial_guard);
-                return Err(e);
-            }
-        };
-
-        let edge_ip = if cfg.experimental.use_cdn_edge_scoring() {
+        let edge_ip = if edge_scoring {
             stream.peer_addr().ok().and_then(|a| match a {
                 SocketAddr::V4(v4) => Some(*v4.ip()),
                 _ => None,
@@ -257,20 +367,100 @@ impl QatiEngine {
             None
         };
 
+        telemetry.record_policy(RoutePolicy::Combine);
         let guard = ConnGuard::acquire(link.clone());
-        drop(dial_guard);
-
-        Ok(ConnectedStream {
-            stream,
+        let shared = Arc::new(StreamAccounting {
             link,
+            scheduler,
             guard,
             dns,
+            telemetry,
+            target_label,
             edge_ip,
             started_at: Instant::now(),
-            rx_bytes: 0,
-            tx_bytes: 0,
-            marked_bulk: false,
-        })
+            rx_bytes: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            marked_bulk: AtomicBool::new(false),
+            recorded: AtomicBool::new(false),
+        });
+
+        Ok(ConnectedStream { stream, shared })
+    }
+}
+
+struct StreamAccounting {
+    link: Arc<LinkState>,
+    scheduler: Arc<Scheduler>,
+    guard: ConnGuard,
+    dns: Arc<PinnedDnsResolver>,
+    telemetry: Arc<crate::telemetry::TelemetryHub>,
+    target_label: String,
+    edge_ip: Option<Ipv4Addr>,
+    started_at: Instant,
+    rx_bytes: AtomicU64,
+    tx_bytes: AtomicU64,
+    marked_bulk: AtomicBool,
+    recorded: AtomicBool,
+}
+
+impl StreamAccounting {
+    fn on_rx(&self, n: u64) {
+        if n > 0 {
+            let rx = self.rx_bytes.fetch_add(n, Relaxed) + n;
+            self.link.add_rx_bytes(n);
+            if !self.marked_bulk.load(Relaxed) && rx + self.tx_bytes.load(Relaxed) >= 64 * 1024 {
+                if !self.marked_bulk.swap(true, Relaxed) {
+                    self.guard.mark_bulk();
+                }
+            }
+        }
+    }
+
+    fn on_tx(&self, n: u64) {
+        if n > 0 {
+            let tx = self.tx_bytes.fetch_add(n, Relaxed) + n;
+            self.link.add_tx_bytes(n);
+            if !self.marked_bulk.load(Relaxed) && self.rx_bytes.load(Relaxed) + tx >= 64 * 1024 {
+                if !self.marked_bulk.swap(true, Relaxed) {
+                    self.guard.mark_bulk();
+                }
+            }
+        }
+    }
+
+    fn record_rewards_once(&self) {
+        if self.recorded.swap(true, Relaxed) {
+            return;
+        }
+        let sum = self.rx_bytes.load(Relaxed) + self.tx_bytes.load(Relaxed);
+        let secs = self.started_at.elapsed().as_secs_f64();
+        if sum > 0 {
+            self.telemetry.push_flow(
+                "QatiEngine".to_string(),
+                self.target_label.clone(),
+                "TCP",
+                "Combine",
+                self.link.info.friendly_name.clone(),
+                sum,
+            );
+        }
+        // Cellular ramp-up protection: match egress.rs so slow-start never poisons Bandit/Edge scores.
+        let steady_sample =
+            (sum >= 512 * 1024 || secs >= 1.5) && !self.link.ramping_up.load(Relaxed);
+        if steady_sample && sum >= 64 * 1024 && secs >= 0.15 {
+            let achieved_bps = (sum as f64 / secs) as u64;
+            self.link.record_bandit_reward(achieved_bps, 1.0);
+            if let Some(ip) = self.edge_ip {
+                self.dns
+                    .record_edge_throughput(self.link.info.if_index, ip, achieved_bps);
+            }
+        }
+    }
+}
+
+impl Drop for StreamAccounting {
+    fn drop(&mut self) {
+        self.record_rewards_once();
     }
 }
 
@@ -279,23 +469,28 @@ impl QatiEngine {
 /// bulk-connection saturation, and records bandit/edge throughput when dropped.
 pub struct ConnectedStream {
     stream: TcpStream,
-    link: Arc<LinkState>,
-    guard: ConnGuard,
-    dns: Arc<PinnedDnsResolver>,
-    edge_ip: Option<Ipv4Addr>,
-    started_at: Instant,
-    rx_bytes: u64,
-    tx_bytes: u64,
-    marked_bulk: bool,
+    shared: Arc<StreamAccounting>,
+}
+
+/// Lock-free counted read half returned by [`ConnectedStream::into_split`].
+pub struct ConnectedReadHalf {
+    half: OwnedReadHalf,
+    shared: Arc<StreamAccounting>,
+}
+
+/// Lock-free counted write half returned by [`ConnectedStream::into_split`].
+pub struct ConnectedWriteHalf {
+    half: OwnedWriteHalf,
+    shared: Arc<StreamAccounting>,
 }
 
 impl ConnectedStream {
     pub fn adapter_name(&self) -> &str {
-        &self.link.info.friendly_name
+        &self.shared.link.info.friendly_name
     }
 
     pub fn adapter_info(&self) -> &AdapterInfo {
-        &self.link.info
+        &self.shared.link.info
     }
 
     pub fn stream(&self) -> &TcpStream {
@@ -307,52 +502,72 @@ impl ConnectedStream {
     }
 
     pub fn rx_bytes(&self) -> u64 {
-        self.rx_bytes
+        self.shared.rx_bytes.load(Relaxed)
     }
 
     pub fn tx_bytes(&self) -> u64 {
-        self.tx_bytes
+        self.shared.tx_bytes.load(Relaxed)
+    }
+
+    /// Returns true if Autopilot has currently soft-drained this stream's underlying adapter
+    /// (signal for download managers to hedge or re-fetch a stalled chunk on another NIC).
+    pub fn is_soft_drained(&self) -> bool {
+        self.shared.link.is_soft_drained(now_ms())
+    }
+
+    /// Returns true if the underlying adapter is still enabled, uncapped, and not in cooldown/drain.
+    pub fn is_link_healthy(&self) -> bool {
+        let now = now_ms();
+        self.shared.link.enabled.load(Relaxed)
+            && !self.shared.link.is_cap_reached()
+            && !self.shared.link.is_in_cooldown(now)
+            && !self.shared.link.is_soft_drained(now)
+    }
+
+    /// Returns Autopilot's BDP-calibrated chunk size for this stream's adapter.
+    pub fn recommended_chunk_size(&self, turbo: bool) -> usize {
+        self.shared
+            .scheduler
+            .autopilot()
+            .recommended_chunk_size(&self.shared.link, turbo)
+    }
+
+    /// Splits into independent, lock-free counted read and write halves (zero `BiLock` contention).
+    pub fn into_split(self) -> (ConnectedReadHalf, ConnectedWriteHalf) {
+        let (r, w) = self.stream.into_split();
+        let shared = self.shared;
+        (
+            ConnectedReadHalf {
+                half: r,
+                shared: shared.clone(),
+            },
+            ConnectedWriteHalf { half: w, shared },
+        )
     }
 
     pub fn into_inner(self) -> TcpStream {
-        // Clone fields out via Drop safety? Move stream directly by suppressing Drop telemetry?
-        // Instead record telemetry now before moving stream out.
-        let mut me = std::mem::ManuallyDrop::new(self);
-        me.record_rewards();
-        // SAFETY: `me` is wrapped in `ManuallyDrop`; `stream`, `link`, `guard`, and `dns`
-        // must still be cleanly handled. Drop `guard`, `link`, `dns`, and read `stream`.
-        unsafe {
-            std::ptr::drop_in_place(&mut me.guard);
-            std::ptr::drop_in_place(&mut me.link);
-            std::ptr::drop_in_place(&mut me.dns);
-            std::ptr::read(&me.stream)
-        }
-    }
-
-    fn maybe_mark_bulk(&mut self) {
-        if !self.marked_bulk && self.rx_bytes + self.tx_bytes >= 64 * 1024 {
-            self.marked_bulk = true;
-            self.guard.mark_bulk();
-        }
-    }
-
-    fn record_rewards(&self) {
-        let sum = self.rx_bytes + self.tx_bytes;
-        let secs = self.started_at.elapsed().as_secs_f64();
-        if sum >= 64 * 1024 && secs >= 0.10 {
-            let achieved_bps = (sum as f64 / secs) as u64;
-            self.link.record_bandit_reward(achieved_bps, 1.0);
-            if let Some(ip) = self.edge_ip {
-                self.dns
-                    .record_edge_throughput(self.link.info.if_index, ip, achieved_bps);
-            }
-        }
+        self.shared.record_rewards_once();
+        self.stream
     }
 }
 
-impl Drop for ConnectedStream {
-    fn drop(&mut self) {
-        self.record_rewards();
+impl ConnectedReadHalf {
+    pub fn adapter_name(&self) -> &str {
+        &self.shared.link.info.friendly_name
+    }
+
+    pub fn rx_bytes(&self) -> u64 {
+        self.shared.rx_bytes.load(Relaxed)
+    }
+}
+
+impl ConnectedWriteHalf {
+    pub fn adapter_name(&self) -> &str {
+        &self.shared.link.info.friendly_name
+    }
+
+    pub fn tx_bytes(&self) -> u64 {
+        self.shared.tx_bytes.load(Relaxed)
     }
 }
 
@@ -366,11 +581,7 @@ impl AsyncRead for ConnectedStream {
         let res = Pin::new(&mut self.stream).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &res {
             let delta = buf.filled().len().saturating_sub(before) as u64;
-            if delta > 0 {
-                self.rx_bytes += delta;
-                self.link.add_rx_bytes(delta);
-                self.maybe_mark_bulk();
-            }
+            self.shared.on_rx(delta);
         }
         res
     }
@@ -384,12 +595,7 @@ impl AsyncWrite for ConnectedStream {
     ) -> Poll<io::Result<usize>> {
         let res = Pin::new(&mut self.stream).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &res {
-            if *n > 0 {
-                let n64 = *n as u64;
-                self.tx_bytes += n64;
-                self.link.add_tx_bytes(n64);
-                self.maybe_mark_bulk();
-            }
+            self.shared.on_tx(*n as u64);
         }
         res
     }
@@ -403,13 +609,50 @@ impl AsyncWrite for ConnectedStream {
     }
 }
 
+impl AsyncRead for ConnectedReadHalf {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.half).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let delta = buf.filled().len().saturating_sub(before) as u64;
+            self.shared.on_rx(delta);
+        }
+        res
+    }
+}
+
+impl AsyncWrite for ConnectedWriteHalf {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.half).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            self.shared.on_tx(*n as u64);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.half).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.half).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::adapter::AdapterKind;
     use crate::config::AdapterPref;
     use std::collections::HashMap;
-    use std::sync::atomic::Ordering::Relaxed;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -417,6 +660,7 @@ mod tests {
     fn builder_configures_engine_without_persisting() {
         let engine = QatiEngine::builder()
             .output_mode(OutputMode::ProxyOnly)
+            .scheduler_mode(SchedulerMode::BanditUcb1)
             .proxy_port(19080)
             .proxy_lan_bind(true)
             .whitelist(vec!["aria2c".to_string()])
@@ -428,6 +672,7 @@ mod tests {
 
         let cfg = engine.config();
         assert_eq!(cfg.output_mode, OutputMode::ProxyOnly);
+        assert_eq!(cfg.scheduler_mode, SchedulerMode::BanditUcb1);
         assert_eq!(cfg.proxy_port, 19080);
         assert_eq!(cfg.proxy_bind_addr, "0.0.0.0");
         assert_eq!(engine.proxy_addr(), "0.0.0.0:19080");
@@ -480,15 +725,17 @@ mod tests {
             &prefs,
         );
 
-        let mut conn = engine.dial_addr(addr, None).await.unwrap();
+        let conn = engine.dial_addr(addr, None).await.unwrap();
         assert_eq!(conn.adapter_name(), "LoopbackEmbed");
-        conn.write_all(b"hello-qati-engine").await.unwrap();
+        assert!(conn.is_link_healthy());
+        let (mut r, mut w) = conn.into_split();
+        w.write_all(b"hello-qati-engine").await.unwrap();
 
         let mut echo = [0u8; 17];
-        conn.read_exact(&mut echo).await.unwrap();
+        r.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"hello-qati-engine");
-        assert_eq!(conn.tx_bytes(), 17);
-        assert_eq!(conn.rx_bytes(), 17);
+        assert_eq!(w.tx_bytes(), 17);
+        assert_eq!(r.rx_bytes(), 17);
 
         let link = engine
             .handle()
@@ -500,7 +747,6 @@ mod tests {
         assert_eq!(link.tx_bytes_total.load(Relaxed), 17);
         assert_eq!(link.rx_bytes_total.load(Relaxed), 17);
 
-        drop(conn);
         engine.shutdown();
     }
 }

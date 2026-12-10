@@ -1,6 +1,6 @@
 use crate::config::QatiConfig;
 use crate::egress::{
-    copy_bidirectional_counted, create_pinned_udp_socket, dial_tcp_with_racing, DialTarget,
+    copy_split_counted, create_pinned_udp_socket, dial_tcp_with_racing_reserved, DialTarget,
     PinnedDnsResolver,
 };
 use crate::process::RoutePolicy;
@@ -10,13 +10,15 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct ProxyServer;
 
@@ -64,8 +66,8 @@ impl ProxyServer {
     ) -> io::Result<()> {
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -191,7 +193,9 @@ async fn handle_socks5(
     let cmd = req[1];
     let atyp = req[3];
 
-    let target = read_socks5_addr(&mut client, atyp).await?;
+    // For UDP ASSOCIATE (0x03), dual-stack clients often send IPv6 `[::]:0` as the dummy
+    // client address hint; allow reading & ignoring IPv6 on CMD 0x03.
+    let target = read_socks5_addr(&mut client, atyp, cmd == 0x03).await?;
 
     match cmd {
         0x01 => {
@@ -201,8 +205,9 @@ async fn handle_socks5(
                 .map(|g| g.experimental)
                 .unwrap_or_default();
             let (candidates, dial_guard) = scheduler.select_candidates_reserved(RoutePolicy::Combine);
+            let reserved_ptr = dial_guard.as_ref().map(|g| g.link().clone());
             let target_str = target.to_string();
-            match dial_tcp_with_racing(
+            match dial_tcp_with_racing_reserved(
                 &target,
                 candidates,
                 &scheduler,
@@ -212,12 +217,25 @@ async fn handle_socks5(
                 Some(&dns),
                 exp.use_parallel_dns_race(),
                 exp.use_cdn_edge_scoring(),
+                reserved_ptr.as_ref(),
             )
             .await
             {
                 Ok((remote, link)) => {
+                    let dial_guard = if dial_guard
+                        .as_ref()
+                        .is_some_and(|g| Arc::ptr_eq(g.link(), &link))
+                    {
+                        dial_guard
+                    } else {
+                        drop(dial_guard);
+                        None
+                    };
                     let reply = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-                    client.write_all(&reply).await?;
+                    if let Err(e) = client.write_all(&reply).await {
+                        drop(dial_guard);
+                        return Err(e);
+                    }
                     telemetry.record_policy(RoutePolicy::Combine);
                     let adapter_name = link.info.friendly_name.clone();
                     let edge_fb = if exp.use_cdn_edge_scoring() {
@@ -228,9 +246,10 @@ async fn handle_socks5(
                     } else {
                         None
                     };
+                    let (lr, lw) = client.into_split();
+                    let (rr, rw) = remote.into_split();
                     let res =
-                        copy_bidirectional_counted(client, remote, link, dial_guard, None, edge_fb)
-                            .await;
+                        copy_split_counted(lr, lw, rr, rw, link, dial_guard, None, edge_fb).await;
                     let total = res.as_ref().map(|(t, r)| t + r).unwrap_or(0);
                     telemetry.push_flow(
                         "SOCKS5".to_string(),
@@ -244,6 +263,10 @@ async fn handle_socks5(
                 }
                 Err(e) => {
                     drop(dial_guard);
+                    telemetry.push_log(
+                        LogLevel::Warn,
+                        format!("SOCKS5 dial failed ({target_str}): {e}"),
+                    );
                     let code = match e.kind() {
                         io::ErrorKind::ConnectionRefused => 0x05,
                         io::ErrorKind::TimedOut => 0x06,
@@ -281,6 +304,7 @@ async fn handle_socks5(
                 client,
                 relay,
                 scheduler,
+                dns,
                 telemetry,
                 &mut shutdown_rx,
             )
@@ -295,7 +319,11 @@ async fn handle_socks5(
     }
 }
 
-async fn read_socks5_addr(client: &mut TcpStream, atyp: u8) -> io::Result<DialTarget> {
+async fn read_socks5_addr(
+    client: &mut TcpStream,
+    atyp: u8,
+    allow_ipv6_dummy: bool,
+) -> io::Result<DialTarget> {
     match atyp {
         0x01 => {
             let mut buf = [0u8; 6];
@@ -326,6 +354,12 @@ async fn read_socks5_addr(client: &mut TcpStream, atyp: u8) -> io::Result<DialTa
             timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut buf))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socks5 ipv6 timeout"))??;
+            if allow_ipv6_dummy {
+                return Ok(DialTarget::Addr(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::UNSPECIFIED,
+                    0,
+                ))));
+            }
             let _ = client
                 .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
@@ -340,25 +374,47 @@ async fn read_socks5_addr(client: &mut TcpStream, atyp: u8) -> io::Result<DialTa
     }
 }
 
+struct UdpAssocSession {
+    wan: Arc<UdpSocket>,
+    link: Arc<crate::scheduler::LinkState>,
+    reader_task: tokio::task::JoinHandle<()>,
+    last_active: Instant,
+}
+
 async fn run_socks5_udp_associate(
     mut tcp_ctrl: TcpStream,
     relay: Arc<UdpSocket>,
     scheduler: Arc<Scheduler>,
+    dns: Arc<PinnedDnsResolver>,
     telemetry: Arc<TelemetryHub>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let mut sessions: HashMap<SocketAddr, (Arc<UdpSocket>, Arc<crate::scheduler::LinkState>)> =
-        HashMap::new();
+    let mut sessions: HashMap<SocketAddr, UdpAssocSession> = HashMap::new();
     let (wan_tx, mut wan_rx) = tokio::sync::mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(256);
 
     let mut ctrl_buf = [0u8; 64];
     let mut udp_buf = vec![0u8; 65535];
+    let mut sweep_tick = tokio::time::interval(Duration::from_secs(15));
+    sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
+                }
+            }
+            _ = sweep_tick.tick() => {
+                let now = Instant::now();
+                let stale: Vec<SocketAddr> = sessions
+                    .iter()
+                    .filter(|(_, s)| now.duration_since(s.last_active) > UDP_SESSION_IDLE_TIMEOUT)
+                    .map(|(k, _)| *k)
+                    .collect();
+                for key in stale {
+                    if let Some(s) = sessions.remove(&key) {
+                        s.reader_task.abort();
+                    }
                 }
             }
             r = tcp_ctrl.read(&mut ctrl_buf) => {
@@ -370,48 +426,99 @@ async fn run_socks5_udp_associate(
             recv = relay.recv_from(&mut udp_buf) => {
                 let (n, client_udp_addr) = match recv {
                     Ok(v) => v,
+                    Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock) => continue,
                     Err(_) => break,
                 };
                 if let Some((dst_target, payload)) = parse_socks5_udp_packet(&udp_buf[..n]) {
-                    if let Ok(dst_addr) = crate::egress::resolve_ipv4_target(&dst_target).await {
-                        if !sessions.contains_key(&client_udp_addr) {
-                            let cands = scheduler.select_candidates(RoutePolicy::Combine);
-                            if let Some(link) = cands.into_iter().next() {
-                                if let Ok(wan) = create_pinned_udp_socket(&link.info) {
-                                    let wan = Arc::new(wan);
-                                    let wan_clone = wan.clone();
-                                    let link_clone = link.clone();
-                                    let tx = wan_tx.clone();
-                                    tokio::spawn(async move {
-                                        let mut rbuf = vec![0u8; 65535];
-                                        while let Ok((rn, from)) = wan_clone.recv_from(&mut rbuf).await {
-                                            link_clone.add_rx_bytes(rn as u64);
-                                            if tx.send((client_udp_addr, from, rbuf[..rn].to_vec())).await.is_err() {
-                                                break;
+                    if !sessions.contains_key(&client_udp_addr) {
+                        let cands = scheduler.select_candidates(RoutePolicy::Combine);
+                        if let Some(link) = cands.into_iter().next() {
+                            if let Ok(wan) = create_pinned_udp_socket(&link.info) {
+                                let wan = Arc::new(wan);
+                                let wan_clone = wan.clone();
+                                let link_clone = link.clone();
+                                let tx = wan_tx.clone();
+                                let reader_task = tokio::spawn(async move {
+                                    let mut rbuf = vec![0u8; 65535];
+                                    loop {
+                                        match wan_clone.recv_from(&mut rbuf).await {
+                                            Ok((rn, from)) => {
+                                                link_clone.add_rx_bytes(rn as u64);
+                                                if tx.send((client_udp_addr, from, rbuf[..rn].to_vec())).await.is_err() {
+                                                    break;
+                                                }
                                             }
+                                            Err(e)
+                                                if matches!(
+                                                    e.kind(),
+                                                    io::ErrorKind::ConnectionReset
+                                                        | io::ErrorKind::WouldBlock
+                                                ) =>
+                                            {
+                                                continue;
+                                            }
+                                            Err(_) => break,
                                         }
-                                    });
-                                    telemetry.push_flow(
-                                        "SOCKS5-UDP".to_string(),
-                                        dst_addr.to_string(),
-                                        "UDP",
-                                        "Combine",
-                                        link.info.friendly_name.clone(),
-                                        0,
-                                    );
-                                    sessions.insert(client_udp_addr, (wan, link));
-                                }
+                                    }
+                                });
+                                telemetry.push_flow(
+                                    "SOCKS5-UDP".to_string(),
+                                    dst_target.to_string(),
+                                    "UDP",
+                                    "Combine",
+                                    link.info.friendly_name.clone(),
+                                    0,
+                                );
+                                sessions.insert(
+                                    client_udp_addr,
+                                    UdpAssocSession {
+                                        wan,
+                                        link,
+                                        reader_task,
+                                        last_active: Instant::now(),
+                                    },
+                                );
                             }
                         }
-                        if let Some((wan, link)) = sessions.get(&client_udp_addr) {
-                            if let Ok(sent) = wan.send_to(payload, dst_addr).await {
-                                link.add_tx_bytes(sent as u64);
+                    }
+                    if let Some(sess) = sessions.get_mut(&client_udp_addr) {
+                        sess.last_active = Instant::now();
+                        match dst_target {
+                            DialTarget::Addr(dst_addr) => {
+                                if let Ok(sent) = sess.wan.send_to(payload, dst_addr).await {
+                                    sess.link.add_tx_bytes(sent as u64);
+                                }
+                            }
+                            DialTarget::HostPort(h, p) => {
+                                // Offload domain resolution so slow DNS never stalls the UDP relay loop.
+                                let wan = sess.wan.clone();
+                                let link = sess.link.clone();
+                                let dns_c = dns.clone();
+                                let data = payload.to_vec();
+                                tokio::spawn(async move {
+                                    let target = DialTarget::HostPort(h.clone(), p);
+                                    let resolved = if let Some(ip) =
+                                        dns_c.resolve_for_adapter(&h, &link.info).await
+                                    {
+                                        Ok(SocketAddr::V4(SocketAddrV4::new(ip, p)))
+                                    } else {
+                                        crate::egress::resolve_ipv4_target(&target).await
+                                    };
+                                    if let Ok(dst_addr) = resolved {
+                                        if let Ok(sent) = wan.send_to(&data, dst_addr).await {
+                                            link.add_tx_bytes(sent as u64);
+                                        }
+                                    }
+                                });
                             }
                         }
                     }
                 }
             }
             Some((client_addr, from_addr, data)) = wan_rx.recv() => {
+                if let Some(sess) = sessions.get_mut(&client_addr) {
+                    sess.last_active = Instant::now();
+                }
                 if let SocketAddr::V4(v4) = from_addr {
                     let mut pkt = Vec::with_capacity(10 + data.len());
                     pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
@@ -422,6 +529,9 @@ async fn run_socks5_udp_associate(
                 }
             }
         }
+    }
+    for (_, sess) in sessions.drain() {
+        sess.reader_task.abort();
     }
     Ok(())
 }
@@ -468,20 +578,35 @@ async fn handle_http(
     connect_timeout: Duration,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(client);
+    let mut header_bytes = 0usize;
     let mut req_line = String::new();
-    let n = timeout(HANDSHAKE_TIMEOUT, reader.read_line(&mut req_line))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http request line timeout"))??;
+    let n = timeout(
+        HANDSHAKE_TIMEOUT,
+        (&mut reader)
+            .take(MAX_HTTP_HEADER_BYTES as u64)
+            .read_line(&mut req_line),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http request line timeout"))??;
     if n == 0 {
         return Ok(());
+    }
+    header_bytes += n;
+    if header_bytes >= MAX_HTTP_HEADER_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "http request line too large"));
     }
 
     let mut headers = Vec::new();
     loop {
+        let rem = MAX_HTTP_HEADER_BYTES.saturating_sub(header_bytes);
+        if rem == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "http headers too large"));
+        }
         let mut line = String::new();
-        let ln = timeout(HANDSHAKE_TIMEOUT, reader.read_line(&mut line))
+        let ln = timeout(HANDSHAKE_TIMEOUT, (&mut reader).take(rem as u64).read_line(&mut line))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http headers timeout"))??;
+        header_bytes += ln;
         if ln == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -509,9 +634,11 @@ async fn handle_http(
         let target = DialTarget::HostPort(host.clone(), port);
         let target_str = format!("{host}:{port}");
         let (candidates, dial_guard) = scheduler.select_candidates_reserved(RoutePolicy::Combine);
+        let reserved_ptr = dial_guard.as_ref().map(|g| g.link().clone());
 
+        let leftover = reader.buffer().to_vec();
         let mut client_stream = reader.into_inner();
-        match dial_tcp_with_racing(
+        match dial_tcp_with_racing_reserved(
             &target,
             candidates,
             &scheduler,
@@ -521,13 +648,34 @@ async fn handle_http(
             Some(&dns),
             exp.use_parallel_dns_race(),
             exp.use_cdn_edge_scoring(),
+            reserved_ptr.as_ref(),
         )
         .await
         {
-            Ok((remote, link)) => {
-                client_stream
+            Ok((mut remote, link)) => {
+                let dial_guard = if dial_guard
+                    .as_ref()
+                    .is_some_and(|g| Arc::ptr_eq(g.link(), &link))
+                {
+                    dial_guard
+                } else {
+                    drop(dial_guard);
+                    None
+                };
+                if let Err(e) = client_stream
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
+                    .await
+                {
+                    drop(dial_guard);
+                    return Err(e);
+                }
+                if !leftover.is_empty() {
+                    if let Err(e) = remote.write_all(&leftover).await {
+                        drop(dial_guard);
+                        return Err(e);
+                    }
+                    link.add_tx_bytes(leftover.len() as u64);
+                }
                 telemetry.record_policy(RoutePolicy::Combine);
                 let adapter_name = link.info.friendly_name.clone();
                 let edge_fb = if exp.use_cdn_edge_scoring() {
@@ -538,15 +686,10 @@ async fn handle_http(
                 } else {
                     None
                 };
-                let res = copy_bidirectional_counted(
-                    client_stream,
-                    remote,
-                    link,
-                    dial_guard,
-                    None,
-                    edge_fb,
-                )
-                .await;
+                let (lr, lw) = client_stream.into_split();
+                let (rr, rw) = remote.into_split();
+                let res =
+                    copy_split_counted(lr, lw, rr, rw, link, dial_guard, None, edge_fb).await;
                 let total = res.as_ref().map(|(t, r)| t + r).unwrap_or(0);
                 telemetry.push_flow(
                     "HTTP-CONNECT".to_string(),
@@ -560,6 +703,10 @@ async fn handle_http(
             }
             Err(e) => {
                 drop(dial_guard);
+                telemetry.push_log(
+                    LogLevel::Warn,
+                    format!("HTTP CONNECT dial failed ({target_str}): {e}"),
+                );
                 let _ = client_stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                     .await;
@@ -567,19 +714,47 @@ async fn handle_http(
             }
         }
     } else {
-        // Plain HTTP proxy forwarding: http://host[:port]/path -> /path
-        let without_scheme = uri.strip_prefix("http://").unwrap_or(uri);
-        let (authority, path) = match without_scheme.find('/') {
-            Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
-            None => (without_scheme, "/"),
-        };
-        let (host, port) = parse_host_port(authority, 80)?;
+        // Plain HTTP proxy forwarding: handle http:// / HTTP://, query-only URIs (`http://h?q`),
+        // and origin-form URIs (`/path` with `Host:` header).
+        let (authority, path_owned): (String, String) =
+            if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("http://") {
+                let rest = &uri[7..];
+                match rest.find(['/', '?', '#']) {
+                    Some(idx) if rest.as_bytes()[idx] == b'/' => {
+                        (rest[..idx].to_string(), rest[idx..].to_string())
+                    }
+                    Some(idx) => (rest[..idx].to_string(), format!("/{}", &rest[idx..])),
+                    None => (rest.to_string(), "/".to_string()),
+                }
+            } else if uri.starts_with('/') {
+                let host_hdr = headers
+                    .iter()
+                    .find_map(|h| {
+                        let (k, v) = h.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("host")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                (host_hdr, uri.to_string())
+            } else {
+                match uri.find(['/', '?', '#']) {
+                    Some(idx) if uri.as_bytes()[idx] == b'/' => {
+                        (uri[..idx].to_string(), uri[idx..].to_string())
+                    }
+                    Some(idx) => (uri[..idx].to_string(), format!("/{}", &uri[idx..])),
+                    None => (uri.to_string(), "/".to_string()),
+                }
+            };
+        let (host, port) = parse_host_port(&authority, 80)?;
         let target = DialTarget::HostPort(host.clone(), port);
         let target_str = format!("{host}:{port}");
         let (candidates, dial_guard) = scheduler.select_candidates_reserved(RoutePolicy::Combine);
+        let reserved_ptr = dial_guard.as_ref().map(|g| g.link().clone());
 
+        let leftover = reader.buffer().to_vec();
         let mut client_stream = reader.into_inner();
-        match dial_tcp_with_racing(
+        match dial_tcp_with_racing_reserved(
             &target,
             candidates,
             &scheduler,
@@ -589,19 +764,47 @@ async fn handle_http(
             Some(&dns),
             exp.use_parallel_dns_race(),
             exp.use_cdn_edge_scoring(),
+            reserved_ptr.as_ref(),
         )
         .await
         {
             Ok((mut remote, link)) => {
-                let mut rebuilt = format!("{method} {path} {version}\r\n");
+                let dial_guard = if dial_guard
+                    .as_ref()
+                    .is_some_and(|g| Arc::ptr_eq(g.link(), &link))
+                {
+                    dial_guard
+                } else {
+                    drop(dial_guard);
+                    None
+                };
+                let mut rebuilt = format!("{method} {path_owned} {version}\r\n");
                 for h in &headers {
-                    if !h.to_ascii_lowercase().starts_with("proxy-connection:") {
-                        rebuilt.push_str(h);
+                    let lower = h.to_ascii_lowercase();
+                    if lower.starts_with("proxy-connection:")
+                        || lower.starts_with("proxy-authorization:")
+                        || lower.starts_with("connection:")
+                        || lower.starts_with("keep-alive:")
+                    {
+                        continue;
                     }
+                    rebuilt.push_str(h);
                 }
-                rebuilt.push_str("\r\n");
-                remote.write_all(rebuilt.as_bytes()).await?;
+                // Force Connection: close so persistent HTTP/1.1 clients open a fresh proxy
+                // request for any different origin instead of leaking requests onto host A.
+                rebuilt.push_str("Connection: close\r\n\r\n");
+                if let Err(e) = remote.write_all(rebuilt.as_bytes()).await {
+                    drop(dial_guard);
+                    return Err(e);
+                }
                 link.add_tx_bytes(rebuilt.len() as u64);
+                if !leftover.is_empty() {
+                    if let Err(e) = remote.write_all(&leftover).await {
+                        drop(dial_guard);
+                        return Err(e);
+                    }
+                    link.add_tx_bytes(leftover.len() as u64);
+                }
                 telemetry.record_policy(RoutePolicy::Combine);
 
                 let adapter_name = link.info.friendly_name.clone();
@@ -613,15 +816,10 @@ async fn handle_http(
                 } else {
                     None
                 };
-                let res = copy_bidirectional_counted(
-                    client_stream,
-                    remote,
-                    link,
-                    dial_guard,
-                    None,
-                    edge_fb,
-                )
-                .await;
+                let (lr, lw) = client_stream.into_split();
+                let (rr, rw) = remote.into_split();
+                let res =
+                    copy_split_counted(lr, lw, rr, rw, link, dial_guard, None, edge_fb).await;
                 let total = res.as_ref().map(|(t, r)| t + r).unwrap_or(0);
                 telemetry.push_flow(
                     "HTTP".to_string(),
@@ -635,6 +833,10 @@ async fn handle_http(
             }
             Err(e) => {
                 drop(dial_guard);
+                telemetry.push_log(
+                    LogLevel::Warn,
+                    format!("HTTP proxy dial failed ({target_str}): {e}"),
+                );
                 let _ = client_stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                     .await;
@@ -771,6 +973,24 @@ mod tests {
         let mut back_http = [0u8; 15];
         hc_stream.read_exact(&mut back_http).await.unwrap();
         assert_eq!(&back_http, b"hello-qati-http");
+        drop(hc_stream);
+
+        // 5. Test plain HTTP POST preserves body bytes buffered alongside headers
+        let mut hp = TcpStream::connect(proxy_addr).await.unwrap();
+        let post_req = format!(
+            "POST http://127.0.0.1:{}/upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 14\r\n\r\nBODY_PRESERVED",
+            echo_addr.port(),
+            echo_addr.port()
+        );
+        hp.write_all(post_req.as_bytes()).await.unwrap();
+        let _ = hp.shutdown().await;
+        let mut echoed_post = Vec::new();
+        hp.read_to_end(&mut echoed_post).await.unwrap();
+        let echoed_str = String::from_utf8_lossy(&echoed_post);
+        assert!(
+            echoed_str.contains("BODY_PRESERVED"),
+            "HTTP proxy dropped buffered POST body: {echoed_str:?}"
+        );
 
         let _ = tx.send(true);
     }
