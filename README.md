@@ -1,27 +1,36 @@
 # Qati
 
-Qati lets you combine multiple internet connections on one Windows PC—such as two USB-tethered phones, Wi-Fi, and Ethernet—into one faster virtual connection or local proxy. Apps like Steam, download managers, and web browsers can pull data across every plugged-in connection at the same time instead of getting stuck on a single adapter.
+Qati combines multiple internet connections on a Windows 10/11 PC—such as USB-tethered phones, Wi-Fi, and Ethernet—so downloads and apps can pull data from all of them at the same time instead of relying on a single adapter.
 
-- **Use every connection together:** Download across USB hotspots, Wi-Fi, and wired links simultaneously without manually splitting downloads.
-- **Per-app or whole-PC routing:** Pick exactly which apps combine connections (Steam and common downloaders are ready out of the box), route all Windows traffic, or run Proxy-Only mode.
-- **Built-in download accelerator:** Large HTTP downloads are automatically split into parallel chunks across all active connections, and stalled chunks are retried on healthier links.
-- **Live speed dashboard & tray mode:** Clean dark interface with selectable accent colors, live `MB/s` throughput graph, data caps per SIM/adapter, and minimize-to-tray support.
-- **Reusable engine:** Other Rust apps and download managers can embed `QatiEngine` directly or launch Qati as a lightweight background proxy.
+- **Use all connections together:** Spread downloads across USB phone hotspots, Wi-Fi, and wired Ethernet at once.
+- **Flexible routing modes:** Combine connections only for selected apps (Steam and common downloaders are preconfigured), route all Windows traffic, or run a local proxy without changing system routes.
+- **Multi-connection HTTP downloads:** Large HTTP downloads are split into parallel byte ranges across active connections, and stalled ranges are retried automatically on working adapters.
+- **Live speed view & data limits:** Dark interface with selectable accent colors, live `MB/s` speed chart, per-adapter usage bars, optional data caps per SIM/adapter, and system tray support.
+- **Reusable Rust library & CLI proxy:** Embed `QatiEngine` directly into another Rust project without GUI dependencies, or run `qati.exe` from the command line as a local SOCKS5/HTTP proxy.
 
 ---
 
-## Easy Install (Windows 10 / 11)
+## Install (Windows 10 / 11)
 
-1. Go to the [Releases](https://github.com/P34SANT/Qati/releases) page and download **`Qati-v1.0.1-windows-x64.zip`**.
-2. Extract all files into a folder (make sure **`wintun.dll`** stays in the same folder as **`qati.exe`**).
-3. Plug in your USB phones (USB tethering enabled) and/or connect to Wi-Fi.
-4. Double-click **`qati.exe`** and accept the Administrator prompt (needed only for the virtual VPN adapter; Proxy-Only mode also works without Admin).
-5. Click **START** and start your download.
+1. Download **`Qati-v1.0.1-windows-x64.zip`** from the [Releases](https://github.com/P34SANT/Qati/releases) page.
+2. Extract all files into one folder (keep **`wintun.dll`** in the same folder as **`qati.exe`**).
+3. Connect your USB phones (with USB tethering turned on), Wi-Fi, and/or Ethernet.
+4. Run **`qati.exe`**. Accept the Administrator prompt if you want to use VPN modes (`Proxy Only` mode works without Administrator rights).
+5. Pick a mode and click **START**.
+
+### Routing Modes
+
+| Mode | Needs Admin? | What it does |
+| --- | --- | --- |
+| **VPN Whitelist** | Yes | Only apps in your whitelist combine connections; other apps use your primary adapter normally. |
+| **Global VPN** | Yes | Routes all Windows traffic through Qati across your active adapters. |
+| **Proxy Only** | No | Starts a local SOCKS5 + HTTP proxy (`127.0.0.1:1080` by default) without creating a virtual VPN adapter. |
+| **VPN + Proxy** | Yes | Runs both the virtual VPN adapter and the local SOCKS5 + HTTP proxy together. |
 
 <details>
-<summary>Optional: Build from Source</summary>
+<summary>Build from Source</summary>
 
-Requires Rust (MSVC toolchain) and Windows SDK (`rc.exe` is included with Visual Studio C++ Build Tools).
+Requires Rust (MSVC toolchain) and the Windows SDK (`rc.exe` from Visual Studio C++ Build Tools).
 
 ```powershell
 git clone https://github.com/P34SANT/Qati.git
@@ -29,19 +38,42 @@ cd Qati
 cargo build --release
 ```
 
-Copy `target\release\qati.exe` and `assets\wintun.dll` into the same folder before running.
+Keep `wintun.dll` in the same folder as `target\release\qati.exe` when running VPN modes.
 
 </details>
 
 ---
 
-## Use `QatiEngine` in Your Own App
+## Command-Line Options
 
-Other download managers, launchers, and tools can reuse Qati's connection combiner either directly in Rust (without pulling in any GUI dependencies) or as a headless local proxy sidecar.
+You can run Qati without a window or test adapters directly from PowerShell / Command Prompt:
 
-### Option A: Embed `QatiEngine` in Rust (`no-GUI` library)
+```powershell
+# Run as a background SOCKS5 + HTTP proxy on port 1080 (no GUI, no saved config changes)
+qati.exe --headless --proxy-only --port 1080
 
-Add `qati` to your `Cargo.toml` with `default-features = false` so `iced` and `tray-icon` are excluded:
+# Same, with experimental speed options enabled for this session
+qati.exe --headless --proxy-only --port 1080 --boost
+
+# List detected network adapters and exit
+qati.exe --list
+
+# Run an offline local loopback throughput test
+qati.exe --benchmark-local
+
+# Benchmark an HTTP URL across active adapters
+qati.exe --benchmark http://example.com/testfile.bin --size-mb 16 --streams 6
+```
+
+---
+
+## Using `QatiEngine` in Your App
+
+Other download managers and tools can use Qati either as a Rust library (without GUI packages) or as a local proxy process.
+
+### Option 1: Rust Library (No GUI)
+
+Add `qati` with `default-features = false` so `iced` and `tray-icon` are not compiled:
 
 ```toml
 [dependencies]
@@ -49,7 +81,7 @@ qati = { git = "https://github.com/P34SANT/Qati", default-features = false }
 tokio = { version = "1", features = ["full"] }
 ```
 
-#### 1. Dial outbound TCP sockets across all adapters (no Admin / no Wintun needed)
+#### Open TCP connections across active adapters (no Admin or Wintun required)
 
 ```rust
 use qati::{ExperimentalConfig, OutputMode, QatiEngine};
@@ -65,10 +97,8 @@ async fn main() -> std::io::Result<()> {
         })
         .build();
 
-    // Opens a TCP stream on the best adapter right now and updates
-    // live throughput & congestion metrics automatically as bytes flow.
     let mut conn = engine.dial_tcp("speed.cloudflare.com", 80).await?;
-    println!("Connected via adapter: {}", conn.adapter_name());
+    println!("Connected on adapter: {}", conn.adapter_name());
 
     conn.write_all(b"HEAD / HTTP/1.1\r\nHost: speed.cloudflare.com\r\nConnection: close\r\n\r\n")
         .await?;
@@ -80,77 +110,70 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-#### 2. Or start Qati's embedded SOCKS5 + HTTP proxy inside your app
+#### Start a local SOCKS5 + HTTP proxy inside your app
 
 ```rust
 use qati::{OutputMode, QatiEngine};
 
-fn start_proxy_engine() -> QatiEngine {
+async fn start_local_proxy() -> std::io::Result<QatiEngine> {
     let engine = QatiEngine::builder()
         .output_mode(OutputMode::ProxyOnly)
-        .proxy_port(19080)
+        .proxy_port(0) // 0 lets Windows pick a free port, or pass a fixed port like 19080
         .build();
 
-    engine.start();
-    println!("Point HTTP/SOCKS5 clients to {}", engine.proxy_addr()); // 127.0.0.1:19080
-    engine
+    if let Some(addr) = engine.start_ready().await? {
+        println!("SOCKS5 and HTTP proxy listening on {addr}");
+    }
+    Ok(engine)
 }
 ```
 
-#### Quick API Reference
+#### Main `QatiEngine` Methods
 
-| Method | What it does |
+| Method | Description |
 | --- | --- |
-| `QatiEngine::builder()` | Configures mode, proxy port, whitelist, experimental boosts, and whether config changes save to `qati.toml` (`false` by default). |
-| `engine.dial_tcp(host, port)` | Opens a load-balanced `ConnectedStream` (`AsyncRead + AsyncWrite`) over the healthiest adapter without starting VPN or proxy listeners. |
-| `engine.dial_addr(addr, sni_host)` | Dials an explicit `SocketAddr` while still allowing per-adapter carrier GeoDNS & CDN edge optimization when `sni_host` is given. |
-| `engine.start()` / `stop()` / `shutdown()` | Starts or stops background VPN/proxy servers, or shuts down the engine runtime cleanly. |
-| `engine.proxy_addr()` | Returns the active `ip:port` for unified SOCKS5 and HTTP proxying. |
-| `engine.snapshot()` / `adapters()` | Returns thread-safe live speeds (`MB/s` / bytes/sec), latencies, active flows, and per-adapter byte counters. |
-| `engine.set_adapter_enabled(name, bool)` | Enables or disables a specific network interface at runtime. |
-| `engine.set_experimental(cfg)` | Toggles experimental transport boosts at runtime. |
+| `QatiEngine::builder()` | Configures routing mode, proxy port, app whitelist, experimental options, and whether changes save to `qati.toml` (`false` by default). |
+| `engine.dial_tcp(host, port)` | Connects a `ConnectedStream` (`AsyncRead + AsyncWrite`) over the best available adapter without starting VPN or proxy listeners. |
+| `engine.dial_tcp_excluding(host, port, &[if_index])` | Connects while skipping specific adapter indices (useful when retrying a slow download chunk on another connection). |
+| `engine.dial_tcp_on_adapter(name, host, port)` | Connects through a specific named adapter. |
+| `engine.dial_addr(addr, sni_host)` | Connects to a `SocketAddr`; passing `sni_host` allows per-adapter DNS lookup when experimental edge selection is enabled. |
+| `engine.start_ready()` / `start()` | Starts configured VPN/proxy services (`start_ready().await` waits until the listener is bound and returns the bound `SocketAddr`). |
+| `engine.stop()` / `shutdown()` | Stops active listeners or shuts down the background runtime. |
+| `engine.proxy_addr()` | Returns the active `ip:port` for SOCKS5 and HTTP proxy requests. |
+| `engine.snapshot()` / `adapters()` | Reads current speeds, latencies, active connection counts, and byte totals per adapter. |
+| `engine.set_adapter_enabled(name, bool)` | Turns an adapter on or off at runtime. |
+| `engine.set_adapter_cap(name, cap_mb)` | Sets or clears an adapter's data limit in MB. |
+| `engine.set_experimental(cfg)` | Updates experimental speed settings at runtime. |
 
----
+### Option 2: Local Proxy for Any Language or Download Manager
 
-### Option B: Run as a Sidecar Proxy for Non-Rust Download Managers
-
-Any download manager (Electron, Python, Go, C#, C++, CLI tools) can launch `qati.exe` in headless proxy mode and send transfers through `127.0.0.1:<port>` (the same port speaks both **SOCKS5** with UDP associate and **HTTP/HTTPS CONNECT**):
-
-```powershell
-qati.exe --headless --proxy-only --port 1080
-```
-
-Add `--boost` to enable all experimental throughput boosts for that session without modifying saved GUI preferences:
+Any app or CLI tool (Python, Go, C#, C++, Electron, `curl`, `aria2c`) can point to Qati's proxy port, which accepts both **SOCKS5** and **HTTP/HTTPS `CONNECT`** on the same port:
 
 ```powershell
-qati.exe --headless --proxy-only --port 1080 --boost
-```
-
-Example download-manager usage:
-
-```powershell
-# curl over SOCKS5 (remote DNS resolution via Qati)
+# curl over SOCKS5 (Qati resolves DNS per adapter)
 curl --socks5-hostname 127.0.0.1:1080 -O https://example.com/large-file.iso
 
-# aria2c with 16 parallel connections spread across all active adapters
+# aria2c opening 16 connections spread across your adapters
 aria2c -x 16 -s 16 --all-proxy="http://127.0.0.1:1080" https://example.com/large-file.iso
 ```
 
 ---
 
-## How It Works Under the Hood (Engineering Details)
+## How It Works
 
-- **True L3 Socket Pinning (`IP_UNICAST_IF`):** Windows normally routes every socket through whichever NIC has the lowest routing metric. Qati discovers active IPv4 adapters via `GetAdaptersAddresses`, skips virtual/TUN loops, binds local sockets to each adapter's interface IP, and pins `IP_UNICAST_IF` so outbound packets physically exit the chosen link.
-- **Wintun Layer-3 TUN + `ipstack`:** In VPN modes, Qati spins up a WireGuard `wintun` interface, installs default routes (`0.0.0.0/1` and `128.0.0.0/1`) plus adapter-specific bypass routes (`/32` / gateway routes) so pinned traffic never loops back into TUN, and terminates user-space TCP/UDP flows via `ipstack`.
-- **Dual-Stack Windows 11 Process Attribution:** Intercepted sockets are matched to owning executables using both `MIB_TCPTABLE_OWNER_PID` / `MIB_TCP6TABLE_OWNER_PID` and UDP equivalents so dual-stack Windows 11 clients (such as Steam and Chromium) cannot leak past the per-app whitelist. DNS `AAAA` queries inside Combined flows return clean empty `NOERROR` responses to keep traffic on pin-controlled IPv4 adapters.
-- **Anti-Bufferbloat Multi-WAN Scheduling:** Tracks live BtlBw (windowed max delivery rate), RTprop (min RTT), active vs. bulk (`>= 64 KB`) connection headroom, and continuous `1.5 s` CONGA-style queue-pressure probing per adapter. Supports **BBR-Headroom** (default equal-drain headroom model), **D-UCB1** (discounting multi-armed bandit throughput exploration), and **Byte-Deficit** scheduling.
-- **Stabilized 3-Second Speed Meter:** Computes throughput using a 3-second (`12 x 250 ms`) sliding ring buffer blended with asymmetric EMA smoothing (`alpha_up = 0.55`, `alpha_down = 0.28`) so live readouts do not flicker wildly on cellular burst jitter.
-- **Transparent HTTP Range-Splitting:** Detects splittable `HTTP/1.x` `GET` downloads supporting `Accept-Ranges: bytes` (`>= 2 MB`) and dynamically fans remaining chunks out across multiple adapters with an out-of-order reassembly buffer.
-- **Carrier GeoDNS + Experimental Operator Boosts (Opt-In):**
-  - *Turbo Chunking + Slow-Chunk Killer:* Drops chunk size to `256 KB`, scales worker concurrency up to `4x` enabled adapters (capped at 12 workers / 20 in-flight chunks), and aborts straggler chunks after `1.5 s` if they fall below `max(adapter_rx / 4, 120 KB/s)` for instant retry on a faster adapter.
-  - *Per-Operator CDN Edge Scoring:* Extracts every `A` record returned by carrier DNS, explores unmeasured CDN IPs, and maintains per-`(if_index, edge_ip)` EWMA throughput scores.
-  - *Parallel DNS Racing:* Races each adapter's ISP DNS servers against `1.1.1.1` and `8.8.8.8` concurrently over `if_index`-pinned UDP/53 sockets.
-  - *TLS ClientHello Split:* Splits initial port-443 `ClientHello` records into 3 bytes + `1 ms` flush + remainder to mitigate SNI inspection throttling.
+- **Sending traffic out specific adapters:** By default, Windows sends new connections through whichever network adapter has the lowest routing metric. Qati detects active IPv4 adapters via `GetAdaptersAddresses`, skips virtual adapters, binds each outbound socket to the chosen adapter's IPv4 address, and sets `IP_UNICAST_IF` so packets leave through that exact hardware interface.
+- **Virtual network interface in VPN modes:** When VPN routing is active, Qati opens a Wintun adapter, installs split default routes (`0.0.0.0/1` and `128.0.0.0/1`) plus bypass routes for physical gateways, and reads TCP/UDP streams in user space with `ipstack` (included in `vendor/ipstack`) before forwarding each stream out a pinned physical socket.
+- **Per-app whitelist matching:** Local sockets are matched to running `.exe` names using Windows IPv4 and IPv6 owner tables (`MIB_TCPTABLE_OWNER_PID`, `MIB_TCP6TABLE_OWNER_PID`, and UDP tables). Whitelisted apps use combined adapters, while non-whitelisted apps stay on your primary adapter. IPv6 `AAAA` DNS queries on combined traffic return an empty `NOERROR` reply so connections stay on IPv4 adapters that Qati can pin.
+- **Adapter selection and stall recovery:** Qati tracks each adapter's recent download speed, minimum latency, active stream count, and periodic latency checks (`BBR-Headroom` by default, with `D-UCB1` and `Byte-Deficit` modes also available). If an adapter drops to zero throughput or stalls while other adapters are still transferring data, Qati temporarily stops assigning new streams to it and shifts work to healthier adapters, while giving cellular links room to ramp up gradually.
+- **Parallel HTTP range downloads:** When a plain `HTTP/1.x` `GET` response is at least `2 MB` and advertises `Accept-Ranges: bytes`, Qati fetches remaining byte ranges in parallel across active adapters, puts chunks back together in order, and re-requests slow or broken chunks on another adapter.
+- **DNS handling and optional speed settings:** DNS lookups query public resolvers and each adapter's own DNS servers over pinned UDP sockets, ignoring poisoned private/sinkhole replies (such as `10.10.34.x`) while waiting for a valid public IP. Enabling **Experimental Boosts** uses smaller `256 KB` HTTP chunks with faster replacement of slow chunks, tracks which CDN IP performs best per adapter, runs parallel DNS queries, and splits the initial port-`443` TLS `ClientHello` write into two segments.
+
+---
+
+## Configuration & Troubleshooting
+
+- **Keep `wintun.dll` next to `qati.exe`:** VPN modes need `wintun.dll` in the same folder as `qati.exe` and Administrator permission to create the virtual adapter. If you cannot run as Administrator, switch to **Proxy Only** mode.
+- **Settings & logs location:** Saved preferences and runtime diagnostic logs are stored in `%APPDATA%\qati\Qati\config\` (`qati.toml` and `qati-last.log`).
 
 ---
 
