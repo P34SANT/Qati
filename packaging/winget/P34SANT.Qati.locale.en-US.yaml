@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: P34SANT.Qati
+PackageVersion: 1.0.1
+PackageLocale: en-US
+Publisher: P34SANT
+PublisherUrl: https://github.com/P34SANT
+PackageName: Qati
+PackageUrl: https://github.com/P34SANT/Qati
+License: MIT
+LicenseUrl: https://github.com/P34SANT/Qati/blob/main/LICENSE
+ShortDescription: Combine multiple internet connections on Windows (USB phones, Wi-Fi, Ethernet) for faster downloads.
+Description: Qati combines multiple internet connections on a Windows 10/11 PC (USB-tethered phones, Wi-Fi, and Ethernet) using a local Wintun virtual adapter or a unified SOCKS5/HTTP proxy, with per-app routing and parallel HTTP range downloading.
+Tags:
+  - multi-wan
+  - load-balancer
+  - channel-bonding
+  - usb-tethering
+  - download-accelerator
+  - socks5
+  - proxy
+  - vpn
+ReleaseNotesUrl: https://github.com/P34SANT/Qati/releases/tag/v1.0.1
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

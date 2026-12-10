@@ -5,8 +5,11 @@ edition = "2021"
 build = "build.rs"
 description = "Combine multiple internet connections on Windows (USB phones, Wi-Fi, Ethernet) into faster downloads, plus an embeddable Rust multi-WAN engine."
 license = "MIT"
+homepage = "https://github.com/P34SANT/Qati"
 repository = "https://github.com/P34SANT/Qati"
 readme = "README.md"
+keywords = ["multi-wan", "load-balancer", "socks5", "vpn", "download-accelerator"]
+categories = ["network-programming", "command-line-utilities", "gui"]
 
 [features]
 default = ["gui"]

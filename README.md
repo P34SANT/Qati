@@ -1,5 +1,9 @@
 # Qati
 
+[![Latest Release](https://img.shields.io/github/v/release/P34SANT/Qati?label=download)](https://github.com/P34SANT/Qati/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-blue)](https://github.com/P34SANT/Qati/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Qati combines multiple internet connections on a Windows 10/11 PC—such as USB-tethered phones, Wi-Fi, and Ethernet—so downloads and apps can pull data from all of them at the same time instead of relying on a single adapter.
 
 - **Use all connections together:** Spread downloads across USB phone hotspots, Wi-Fi, and wired Ethernet at once.
@@ -17,6 +21,13 @@ Qati combines multiple internet connections on a Windows 10/11 PC—such as USB-
 3. Connect your USB phones (with USB tethering turned on), Wi-Fi, and/or Ethernet.
 4. Run **`qati.exe`**. Accept the Administrator prompt if you want to use VPN modes (`Proxy Only` mode works without Administrator rights).
 5. Pick a mode and click **START**.
+
+#### Or install with Scoop
+
+```powershell
+scoop bucket add qati https://github.com/P34SANT/Qati
+scoop install qati
+```
 
 ### Routing Modes
 
@@ -167,6 +178,23 @@ aria2c -x 16 -s 16 --all-proxy="http://127.0.0.1:1080" https://example.com/large
 - **Adapter selection and stall recovery:** Qati tracks each adapter's recent download speed, minimum latency, active stream count, and periodic latency checks (`BBR-Headroom` by default, with `D-UCB1` and `Byte-Deficit` modes also available). If an adapter drops to zero throughput or stalls while other adapters are still transferring data, Qati temporarily stops assigning new streams to it and shifts work to healthier adapters, while giving cellular links room to ramp up gradually.
 - **Parallel HTTP range downloads:** When a plain `HTTP/1.x` `GET` response is at least `2 MB` and advertises `Accept-Ranges: bytes`, Qati fetches remaining byte ranges in parallel across active adapters, puts chunks back together in order, and re-requests slow or broken chunks on another adapter.
 - **DNS handling and optional speed settings:** DNS lookups query public resolvers and each adapter's own DNS servers over pinned UDP sockets, ignoring poisoned private/sinkhole replies (such as `10.10.34.x`) while waiting for a valid public IP. Enabling **Experimental Boosts** uses smaller `256 KB` HTTP chunks with faster replacement of slow chunks, tracks which CDN IP performs best per adapter, runs parallel DNS queries, and splits the initial port-`443` TLS `ClientHello` write into two segments.
+
+---
+
+## Common Questions
+
+### How do I use Wi-Fi and mobile data (USB tethering) at the same time on Windows?
+Connect to Wi-Fi, plug in one or more phones over USB with **USB tethering** enabled, open `qati.exe`, and click **START**. Windows normally routes everything through a single default adapter; Qati opens sockets on each enabled adapter so downloads use all of them together.
+
+### How is Qati different from Speedify, Connectify Dispatch, or `dispatch-proxy`?
+- **No remote server or subscription:** Tools like Speedify tunnel all packets to a paid remote VPN server. Qati runs 100% locally on your Windows PC with no account and no external server.
+- **Per-app virtual adapter + proxy + HTTP chunking:** Older proxy-only tools like `dispatch-proxy` required manual SOCKS/HTTP proxy configuration in every app and are no longer maintained. Qati includes both a local SOCKS5/HTTP proxy and a Windows Wintun virtual adapter with per-app whitelist routing and built-in parallel HTTP range downloading.
+
+### Can I combine connections for Steam or large downloads without increasing ping in online games?
+Yes. Use **VPN Whitelist** mode. Only the `.exe` apps in your whitelist (such as `steam.exe`, browsers, or download managers) spread traffic across your connections, while games and voice chat stay on your primary connection.
+
+### What kinds of downloads combine speeds across adapters?
+Because Qati works without an external bonding server, a single TCP stream uses one adapter at a time. Downloads that open multiple connections—such as **Steam**, **epic/game launchers**, **torrent clients**, **IDM / `aria2c`**, **web browsers** loading multiple assets, and **`HTTP/1.x` file downloads (`>= 2 MB`) that support byte ranges**—pull across all enabled adapters at the same time.
 
 ---
 
