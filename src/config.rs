@@ -3,18 +3,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum OutputMode {
+    #[default]
     VpnWhitelist,
     VpnGlobal,
     ProxyOnly,
     VpnAndProxy,
-}
-
-impl Default for OutputMode {
-    fn default() -> Self {
-        Self::VpnWhitelist
-    }
 }
 
 impl OutputMode {
@@ -66,20 +61,15 @@ impl std::fmt::Display for OutputMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SchedulerMode {
+    #[default]
     #[serde(alias = "Adaptive")]
     BbrHeadroom,
     #[serde(alias = "WeightedLeastConn")]
     BanditUcb1,
     #[serde(alias = "WeightedRoundRobin")]
     DeficitByteFair,
-}
-
-impl Default for SchedulerMode {
-    fn default() -> Self {
-        Self::BbrHeadroom
-    }
 }
 
 impl SchedulerMode {
@@ -223,6 +213,7 @@ pub struct QatiConfig {
     pub block_quic_udp443: bool,
     pub race_delay_ms: u64,
     pub connect_timeout_ms: u64,
+    pub diagnostic_log: bool,
 }
 
 impl Default for QatiConfig {
@@ -247,6 +238,7 @@ impl Default for QatiConfig {
             block_quic_udp443: false,
             race_delay_ms: 300,
             connect_timeout_ms: 4000,
+            diagnostic_log: false,
         }
     }
 }
@@ -294,6 +286,8 @@ impl QatiConfig {
     }
 
     pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -301,7 +295,8 @@ impl QatiConfig {
         }
         let encoded = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+        let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), seq));
         fs::write(&tmp, encoded)?;
         atomic_replace_file(&tmp, path)
     }
@@ -311,15 +306,11 @@ impl QatiConfig {
         if trimmed.is_empty() {
             return None;
         }
-        let exe = std::path::Path::new(&trimmed)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&trimmed)
-            .to_string();
-        if exe.is_empty() {
+        let exe = trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim();
+        if exe.is_empty() || exe == "." || exe == ".." || exe == ".exe" {
             None
         } else if exe.ends_with(".exe") {
-            Some(exe)
+            Some(exe.to_string())
         } else {
             Some(format!("{exe}.exe"))
         }
@@ -374,13 +365,8 @@ mod tests {
 
     #[test]
     fn toml_round_trip() {
-        let mut cfg = QatiConfig::default();
-        cfg.output_mode = OutputMode::VpnAndProxy;
-        cfg.scheduler_mode = SchedulerMode::BanditUcb1;
-        cfg.proxy_bind_addr = "0.0.0.0".to_string();
-        cfg.proxy_port = 7890;
-        cfg.sticky_ports = vec![27015, 27016];
-        cfg.adapter_prefs.insert(
+        let mut adapter_prefs = HashMap::new();
+        adapter_prefs.insert(
             "USB Ethernet".to_string(),
             AdapterPref {
                 enabled: true,
@@ -389,6 +375,15 @@ mod tests {
                 data_cap_mb: Some(5000),
             },
         );
+        let cfg = QatiConfig {
+            output_mode: OutputMode::VpnAndProxy,
+            scheduler_mode: SchedulerMode::BanditUcb1,
+            proxy_bind_addr: "0.0.0.0".to_string(),
+            proxy_port: 7890,
+            sticky_ports: vec![27015, 27016],
+            adapter_prefs,
+            ..Default::default()
+        };
 
         let dir = std::env::temp_dir().join(format!("qati_cfg_test_{}", std::process::id()));
         let path = dir.join("qati.toml");
@@ -430,5 +425,20 @@ mod tests {
         let encoded = toml::to_string_pretty(&cfg).expect("encode toml");
         let decoded: QatiConfig = toml::from_str(&encoded).expect("decode toml");
         assert_eq!(cfg, decoded);
+    }
+
+    #[test]
+    fn diagnostic_log_defaults_false_and_roundtrips() {
+        let mut cfg = QatiConfig::default();
+        assert!(!cfg.diagnostic_log);
+
+        cfg.diagnostic_log = true;
+        let encoded = toml::to_string_pretty(&cfg).expect("encode toml");
+        let decoded: QatiConfig = toml::from_str(&encoded).expect("decode toml");
+        assert!(decoded.diagnostic_log);
+        assert_eq!(cfg, decoded);
+
+        let partial: QatiConfig = toml::from_str("proxy_port = 1081\n").expect("partial toml");
+        assert!(!partial.diagnostic_log);
     }
 }

@@ -1,7 +1,7 @@
 [package]
 edition = "2024"
 name = "ipstack"
-version = "1.0.1"
+version = "1.0.2"
 authors = ["Narrowlink <opensource@narrowlink.com>"]
 description = "Asynchronous lightweight userspace implementation of TCP/IP stack for Tun device"
 license = "Apache-2.0"
@@ -17,3 +17,12 @@ log = { version = "0.4", default-features = false }
 rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
 thiserror = { version = "2.0", default-features = false }
 tokio = { version = "1.52", default-features = false, features = ["sync", "rt", "time", "io-util", "macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -5,8 +5,8 @@ pub use self::tcp::{TcpConfig, TcpOptions};
 pub use self::udp::IpStackUdpStream;
 pub use self::unknown::IpStackUnknownTransport;
 
-mod seqnum;
-mod tcb;
+pub(crate) mod seqnum;
+pub(crate) mod tcb;
 mod tcp;
 mod udp;
 mod unknown;

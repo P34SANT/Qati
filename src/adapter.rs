@@ -139,14 +139,43 @@ pub fn is_elevated() -> bool {
 }
 
 #[cfg(windows)]
+unsafe fn read_sockaddr_ipv4(
+    sa: *const windows_sys::Win32::Networking::WinSock::SOCKADDR,
+    len: i32,
+) -> Option<Ipv4Addr> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    if sa.is_null() || len < std::mem::size_of::<SOCKADDR_IN>() as i32 {
+        return None;
+    }
+    let family = std::ptr::addr_of!((*sa).sa_family).read_unaligned();
+    if family != AF_INET {
+        return None;
+    }
+    let sin = std::ptr::read_unaligned(sa as *const SOCKADDR_IN);
+    Some(Ipv4Addr::from(sin.sin_addr.S_un.S_addr.to_ne_bytes()))
+}
+
+#[cfg(windows)]
 pub fn discover_adapters() -> Vec<AdapterInfo> {
+    match discover_adapters_checked() {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!("discover_adapters failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn discover_adapters_checked() -> std::io::Result<Vec<AdapterInfo>> {
     use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GAA_FLAG_INCLUDE_GATEWAYS,
-        GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
+        GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    const IP_DAD_STATE_PREFERRED: i32 = 4;
 
     #[derive(Clone, Copy)]
     struct DefaultRoute {
@@ -157,49 +186,54 @@ pub fn discover_adapters() -> Vec<AdapterInfo> {
     let mut default_routes: HashMap<u32, DefaultRoute> = HashMap::new();
     unsafe {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
-        if GetIpForwardTable2(AF_INET, &mut table) == 0 && !table.is_null() {
-            let rows = std::slice::from_raw_parts(
-                (*table).Table.as_ptr(),
-                (*table).NumEntries as usize,
-            );
-            for row in rows {
-                let prefix_len = row.DestinationPrefix.PrefixLength;
-                let dest_ip = Ipv4Addr::from(
-                    row.DestinationPrefix
-                        .Prefix
-                        .Ipv4
-                        .sin_addr
-                        .S_un
-                        .S_addr
-                        .to_ne_bytes(),
-                );
-                if prefix_len == 0 && dest_ip.is_unspecified() {
-                    let gw = if row.NextHop.si_family == AF_INET {
-                        let ip = Ipv4Addr::from(
-                            row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
-                        );
-                        if ip.is_unspecified() {
-                            None
+        let rt_ret = GetIpForwardTable2(AF_INET, &mut table);
+        if rt_ret != 0 {
+            return Err(std::io::Error::from_raw_os_error(rt_ret as i32));
+        }
+        if !table.is_null() {
+            let num_entries = std::ptr::addr_of!((*table).NumEntries).read() as usize;
+            if num_entries > 0 {
+                let first_row = std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>();
+                let rows = std::slice::from_raw_parts(first_row, num_entries);
+                for row in rows {
+                    let prefix_len = row.DestinationPrefix.PrefixLength;
+                    let prefix_family = row.DestinationPrefix.Prefix.si_family;
+                    if prefix_family != AF_INET {
+                        continue;
+                    }
+                    let dest_ip = Ipv4Addr::from(
+                        row.DestinationPrefix
+                            .Prefix
+                            .Ipv4
+                            .sin_addr
+                            .S_un
+                            .S_addr
+                            .to_ne_bytes(),
+                    );
+                    if prefix_len == 0 && dest_ip.is_unspecified() {
+                        let gw = if row.NextHop.si_family == AF_INET {
+                            let ip = Ipv4Addr::from(
+                                row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
+                            );
+                            if ip.is_unspecified() { None } else { Some(ip) }
                         } else {
-                            Some(ip)
-                        }
-                    } else {
-                        None
-                    };
-                    default_routes
-                        .entry(row.InterfaceIndex)
-                        .and_modify(|existing| {
-                            if row.Metric < existing.metric {
-                                *existing = DefaultRoute {
-                                    gateway: gw.or(existing.gateway),
-                                    metric: row.Metric,
-                                };
-                            }
-                        })
-                        .or_insert(DefaultRoute {
-                            gateway: gw,
-                            metric: row.Metric,
-                        });
+                            None
+                        };
+                        default_routes
+                            .entry(row.InterfaceIndex)
+                            .and_modify(|existing| {
+                                if row.Metric < existing.metric {
+                                    *existing = DefaultRoute {
+                                        gateway: gw.or(existing.gateway),
+                                        metric: row.Metric,
+                                    };
+                                }
+                            })
+                            .or_insert(DefaultRoute {
+                                gateway: gw,
+                                metric: row.Metric,
+                            });
+                    }
                 }
             }
             FreeMibTable(table as *const _);
@@ -207,38 +241,41 @@ pub fn discover_adapters() -> Vec<AdapterInfo> {
     }
 
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_PREFIX;
-    let mut buf_len: u32 = 32 * 1024;
-    let mut buf: Vec<u8> = vec![0; buf_len as usize];
+    let mut words: Vec<u64> = vec![0u64; (32 * 1024) / 8];
+    let mut buf_len: u32 = (words.len() * 8) as u32;
+    let mut status = ERROR_BUFFER_OVERFLOW;
 
-    let status = unsafe {
-        let ret = GetAdaptersAddresses(
-            AF_INET as u32,
-            flags,
-            std::ptr::null(),
-            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
-            &mut buf_len,
-        );
-        if ret == ERROR_BUFFER_OVERFLOW {
-            buf.resize(buf_len as usize, 0);
+    for _attempt in 0..5 {
+        status = unsafe {
             GetAdaptersAddresses(
                 AF_INET as u32,
                 flags,
                 std::ptr::null(),
-                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                words.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
                 &mut buf_len,
             )
-        } else {
-            ret
+        };
+        if status != ERROR_BUFFER_OVERFLOW {
+            break;
         }
-    };
+        let target_bytes = (buf_len as usize)
+            .saturating_add((buf_len as usize) / 4)
+            .saturating_add(4096);
+        let word_len = target_bytes.div_ceil(8);
+        words.resize(word_len, 0u64);
+        buf_len = (words.len() * 8) as u32;
+    }
 
-    if status != 0 || buf_len == 0 {
-        return Vec::new();
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    if buf_len == 0 {
+        return Ok(Vec::new());
     }
 
     let mut adapters = Vec::new();
     unsafe {
-        let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        let mut ptr = words.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !ptr.is_null() {
             let aa = &*ptr;
             let if_index = aa.Anonymous1.Anonymous.IfIndex;
@@ -248,38 +285,42 @@ pub fn discover_adapters() -> Vec<AdapterInfo> {
                     let friendly_name = wide_ptr_to_string(aa.FriendlyName);
                     let description = wide_ptr_to_string(aa.Description);
 
-                    let mut ipv4: Option<Ipv4Addr> = None;
+                    let mut preferred_ipv4: Option<Ipv4Addr> = None;
+                    let mut fallback_ipv4: Option<Ipv4Addr> = None;
                     let mut ua = aa.FirstUnicastAddress;
                     while !ua.is_null() {
                         let uref = &*ua;
-                        if !uref.Address.lpSockaddr.is_null()
-                            && (*uref.Address.lpSockaddr).sa_family == AF_INET
+                        if let Some(ip) =
+                            read_sockaddr_ipv4(uref.Address.lpSockaddr, uref.Address.iSockaddrLength)
                         {
-                            let sin = &*(uref.Address.lpSockaddr as *const SOCKADDR_IN);
-                            let ip = Ipv4Addr::from(sin.sin_addr.S_un.S_addr.to_ne_bytes());
                             if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                                ipv4 = Some(ip);
-                                break;
+                                if uref.DadState == IP_DAD_STATE_PREFERRED {
+                                    preferred_ipv4 = Some(ip);
+                                    break;
+                                } else if fallback_ipv4.is_none() {
+                                    fallback_ipv4 = Some(ip);
+                                }
                             }
                         }
                         ua = uref.Next;
                     }
+                    let ipv4 = preferred_ipv4.or(fallback_ipv4);
 
                     if let Some(ip) = ipv4 {
-                        if friendly_name != QATI_TUN_NAME && ip != QATI_TUN_ADDR {
+                        let is_qati_tun = friendly_name
+                            .to_ascii_lowercase()
+                            .starts_with(&QATI_TUN_NAME.to_ascii_lowercase())
+                            || ip == QATI_TUN_ADDR;
+                        if !is_qati_tun {
                             let mut gateway = route.gateway;
                             if gateway.is_none() {
                                 let mut gw_ptr = aa.FirstGatewayAddress;
                                 while !gw_ptr.is_null() {
                                     let gref = &*gw_ptr;
-                                    if !gref.Address.lpSockaddr.is_null()
-                                        && (*gref.Address.lpSockaddr).sa_family == AF_INET
-                                    {
-                                        let sin =
-                                            &*(gref.Address.lpSockaddr as *const SOCKADDR_IN);
-                                        let gip = Ipv4Addr::from(
-                                            sin.sin_addr.S_un.S_addr.to_ne_bytes(),
-                                        );
+                                    if let Some(gip) = read_sockaddr_ipv4(
+                                        gref.Address.lpSockaddr,
+                                        gref.Address.iSockaddrLength,
+                                    ) {
                                         if !gip.is_unspecified() {
                                             gateway = Some(gip);
                                             break;
@@ -293,11 +334,10 @@ pub fn discover_adapters() -> Vec<AdapterInfo> {
                             let mut dns_ptr = aa.FirstDnsServerAddress;
                             while !dns_ptr.is_null() {
                                 let dref = &*dns_ptr;
-                                if !dref.Address.lpSockaddr.is_null()
-                                    && (*dref.Address.lpSockaddr).sa_family == AF_INET
-                                {
-                                    let sin = &*(dref.Address.lpSockaddr as *const SOCKADDR_IN);
-                                    let dip = Ipv4Addr::from(sin.sin_addr.S_un.S_addr.to_ne_bytes());
+                                if let Some(dip) = read_sockaddr_ipv4(
+                                    dref.Address.lpSockaddr,
+                                    dref.Address.iSockaddrLength,
+                                ) {
                                     if !dip.is_loopback()
                                         && !dip.is_unspecified()
                                         && !dip.is_link_local()
@@ -312,7 +352,6 @@ pub fn discover_adapters() -> Vec<AdapterInfo> {
 
                             let kind =
                                 classify_adapter_kind(aa.IfType, &friendly_name, &description);
-                            // Windows effective route metric = InterfaceMetric + RouteMetric.
                             let metric = aa.Ipv4Metric.saturating_add(route.metric);
                             let link_speed_mbps = if aa.ReceiveLinkSpeed == u64::MAX {
                                 0
@@ -347,12 +386,17 @@ pub fn discover_adapters() -> Vec<AdapterInfo> {
             .then_with(|| a.metric.cmp(&b.metric))
             .then_with(|| a.friendly_name.cmp(&b.friendly_name))
     });
-    adapters
+    Ok(adapters)
 }
 
 #[cfg(not(windows))]
 pub fn discover_adapters() -> Vec<AdapterInfo> {
     Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn discover_adapters_checked() -> std::io::Result<Vec<AdapterInfo>> {
+    Ok(Vec::new())
 }
 
 #[cfg(windows)]
@@ -369,12 +413,38 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
 }
 
 #[cfg(windows)]
-pub struct NetworkWatcher {
+struct MibWatcherHandles {
     route_handle: windows_sys::Win32::Foundation::HANDLE,
     addr_handle: windows_sys::Win32::Foundation::HANDLE,
+    ctx_ptr: *mut Arc<Notify>,
+}
+
+#[cfg(windows)]
+impl Drop for MibWatcherHandles {
+    fn drop(&mut self) {
+        use windows_sys::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
+        unsafe {
+            if !self.route_handle.is_null() {
+                CancelMibChangeNotify2(self.route_handle);
+                self.route_handle = std::ptr::null_mut();
+            }
+            if !self.addr_handle.is_null() {
+                CancelMibChangeNotify2(self.addr_handle);
+                self.addr_handle = std::ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                drop(Box::from_raw(self.ctx_ptr));
+                self.ctx_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct NetworkWatcher {
+    handles: MibWatcherHandles,
     rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>,
     debounce_task: tokio::task::JoinHandle<()>,
-    _ctx: Box<Arc<Notify>>,
 }
 
 #[cfg(windows)]
@@ -414,9 +484,7 @@ impl NetworkWatcher {
             }
         }
 
-        let ctx = Box::new(notify.clone());
-        let ctx_ptr: *const core::ffi::c_void = (&*ctx as *const Arc<Notify>).cast();
-
+        let ctx_ptr: *mut Arc<Notify> = Box::into_raw(Box::new(notify.clone()));
         let mut route_handle: HANDLE = std::ptr::null_mut();
         let mut addr_handle: HANDLE = std::ptr::null_mut();
 
@@ -424,77 +492,116 @@ impl NetworkWatcher {
             let r1 = NotifyRouteChange2(
                 AF_INET,
                 Some(on_route_change),
-                ctx_ptr,
+                ctx_ptr.cast(),
                 false,
                 &mut route_handle,
             );
+            if r1 != 0 {
+                route_handle = std::ptr::null_mut();
+            }
             let r2 = NotifyUnicastIpAddressChange(
                 AF_INET,
                 Some(on_addr_change),
-                ctx_ptr,
+                ctx_ptr.cast(),
                 false,
                 &mut addr_handle,
             );
+            if r2 != 0 {
+                addr_handle = std::ptr::null_mut();
+            }
             (r1 == 0, r2 == 0)
         };
 
-        // Dedicated debounce task so `wait_change()` inside `tokio::select!` is 100% cancel-safe
-        // and never gets starved by the 250ms metrics ticker.
-        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
-        let fallback_poll = !route_ok && !addr_ok;
-        let debounce_task = tokio::spawn(async move {
-            loop {
-                if fallback_poll {
-                    tokio::select! {
-                        _ = notify.notified() => {}
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                    }
-                } else {
-                    notify.notified().await;
-                }
-                // Coalesce rapid Win32 route/address bursts for 350ms before signaling orchestrator.
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(350);
-                loop {
-                    tokio::select! {
-                        _ = notify.notified() => continue,
-                        _ = tokio::time::sleep_until(deadline) => break,
-                    }
-                }
-                let _ = tx.try_send(());
-            }
-        });
-
-        Self {
+        // Construct RAII guard immediately so handles and ctx_ptr are always cancelled/freed on unwind.
+        let handles = MibWatcherHandles {
             route_handle,
             addr_handle,
+            ctx_ptr,
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        let fallback_dur = if !route_ok || !addr_ok {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::from_secs(12)
+        };
+        let debounce_task = spawn_watcher_loop(
+            notify,
+            tx,
+            std::time::Duration::from_millis(350),
+            std::time::Duration::from_millis(2500),
+            fallback_dur,
+        );
+
+        Self {
+            handles,
             rx: tokio::sync::Mutex::new(rx),
             debounce_task,
-            _ctx: ctx,
         }
     }
 
     pub async fn wait_change(&self) {
         let mut guard = self.rx.lock().await;
-        let _ = guard.recv().await;
+        if guard.recv().await.is_none() {
+            drop(guard);
+            std::future::pending::<()>().await;
+        }
     }
 }
 
 #[cfg(windows)]
 impl Drop for NetworkWatcher {
     fn drop(&mut self) {
-        use windows_sys::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
         self.debounce_task.abort();
-        unsafe {
-            if !self.route_handle.is_null() {
-                CancelMibChangeNotify2(self.route_handle);
-                self.route_handle = std::ptr::null_mut();
+        // MibWatcherHandles::drop cancels both handles first, then frees ctx_ptr.
+        let _ = &self.handles;
+    }
+}
+
+#[cfg(any(windows, test))]
+fn spawn_watcher_loop(
+    notify: Arc<Notify>,
+    tx: tokio::sync::mpsc::Sender<()>,
+    debounce: std::time::Duration,
+    settle_delay: std::time::Duration,
+    fallback_poll: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut from_notify = false;
+        loop {
+            if !from_notify {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(fallback_poll) => {
+                        let _ = tx.try_send(());
+                        continue;
+                    }
+                }
             }
-            if !self.addr_handle.is_null() {
-                CancelMibChangeNotify2(self.addr_handle);
-                self.addr_handle = std::ptr::null_mut();
+            from_notify = false;
+
+            let deadline = tokio::time::Instant::now() + debounce;
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => continue,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+            let _ = tx.try_send(());
+
+            // Wait quietly for late DHCP / DAD / 0.0.0.0/0 route stabilization;
+            // if a new OS notification arrives during settle, debounce it cleanly.
+            let settle_deadline = tokio::time::Instant::now() + settle_delay;
+            tokio::select! {
+                _ = notify.notified() => {
+                    from_notify = true;
+                }
+                _ = tokio::time::sleep_until(settle_deadline) => {
+                    let _ = tx.try_send(());
+                }
             }
         }
-    }
+    })
 }
 
 #[cfg(not(windows))]
@@ -570,5 +677,55 @@ mod tests {
                 a.if_index
             );
         }
+    }
+
+    #[tokio::test]
+    async fn watcher_loop_debounces_and_emits_settle_recheck() {
+        let notify = Arc::new(Notify::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let handle = spawn_watcher_loop(
+            notify.clone(),
+            tx,
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(55),
+            std::time::Duration::from_secs(60),
+        );
+
+        notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        notify.notify_one();
+
+        tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv())
+            .await
+            .expect("debounced trigger")
+            .expect("channel open");
+        tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv())
+            .await
+            .expect("settle follow-up trigger")
+            .expect("channel open");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn watcher_loop_emits_periodic_fallback_without_os_events() {
+        let notify = Arc::new(Notify::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let handle = spawn_watcher_loop(
+            notify,
+            tx,
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(40),
+        );
+
+        tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv())
+            .await
+            .expect("fallback trigger without OS notify")
+            .expect("channel open");
+
+        handle.abort();
     }
 }

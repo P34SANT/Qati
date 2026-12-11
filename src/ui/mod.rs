@@ -9,20 +9,22 @@ use crate::telemetry::{
     format_bytes, format_mbs, AdapterTelemetry, LinkHealth, LogLevel, TelemetrySnapshot,
 };
 use crate::tray::{TrayAction, TrayController};
+use crate::updater::{ReleaseInfo, UpdateCheckOutcome, CURRENT_VERSION};
 use chart::{nice_peak_bps, QLogoMark, ThroughputChart};
 use iced::widget::{
-    button, canvas, column, container, pick_list, progress_bar, row, scrollable, space, text,
-    text_input, toggler,
+    button, canvas, center, column, container, mouse_area, opaque, pick_list, progress_bar, row,
+    scrollable, space, stack, text, text_input, toggler,
 };
 use iced::{window, Alignment, Element, Length, Size, Subscription, Task, Theme};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use theme::{
     accent_palette, accent_swatch_style, adapter_card_box, badge_box, card_box, chip_button_style,
-    nav_button_style, obsidian_input_style, obsidian_menu_style, obsidian_pick_list_style,
-    obsidian_scrollable_style, obsidian_toggler_style, pill_button_style, qati_theme,
-    series_color_for_name, share_bar_style, surface_box, ACCENT_AMBER, ACCENT_GREEN, ACCENT_RED,
-    BG_ELEVATED, MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    modal_backdrop_box, modal_card_box, nav_button_style, obsidian_input_style,
+    obsidian_menu_style, obsidian_pick_list_style, obsidian_scrollable_style,
+    obsidian_toggler_style, pill_button_style, qati_theme, series_color_for_name, share_bar_style,
+    surface_box, ACCENT_AMBER, ACCENT_GREEN, ACCENT_RED, BG_ELEVATED, MONO, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub enum Message {
     ToggleSystemProxy(bool),
     ToggleBlockQuic(bool),
     ToggleMinimizeToTray(bool),
+    ToggleDiagnosticLog(bool),
+    OpenDiagLogFolder,
     WhitelistInputChanged(String),
     AddWhitelistSubmit,
     AddWhitelistNamed(String),
@@ -72,6 +76,23 @@ pub enum Message {
     WindowMinimizedCheck(window::Id, Option<bool>),
     BeginQuit(Option<window::Id>),
     ShutdownComplete,
+    OpenSettings,
+    CloseSettings,
+    CheckForUpdates,
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    OpenUpdateUrl(String),
+}
+
+#[derive(Debug, Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available(ReleaseInfo),
+    Failed(String),
 }
 
 pub struct QatiApp {
@@ -89,8 +110,11 @@ pub struct QatiApp {
     whitelist_input: String,
     process_filter: String,
     running_procs: Vec<RunningProcess>,
+    pending_transition: Option<(bool, Instant)>,
     window_hidden: bool,
     shutting_down: bool,
+    settings_open: bool,
+    update_state: UpdateState,
     // VSync & smooth animation state
     anim_dirty: bool,
     last_frame_at: Instant,
@@ -157,8 +181,11 @@ impl QatiApp {
             whitelist_input: String::new(),
             process_filter: String::new(),
             running_procs: Vec::new(),
+            pending_transition: None,
             window_hidden: false,
             shutting_down: false,
+            settings_open: false,
+            update_state: UpdateState::Checking,
             anim_dirty: false,
             last_frame_at: now,
             last_sample_at: now,
@@ -175,9 +202,39 @@ impl QatiApp {
 
         let scan_task = Task::perform(
             tokio::task::spawn_blocking(crate::process::list_running_processes),
-            |res| Message::ProcessesLoaded(res.unwrap_or_default()),
+            |res| match res {
+                Ok(procs) => Message::ProcessesLoaded(procs),
+                Err(e) => {
+                    tracing::warn!("Process scan join error: {e}");
+                    Message::ProcessesLoaded(Vec::new())
+                }
+            },
         );
-        (app, scan_task)
+        let update_task = Task::perform(
+            tokio::task::spawn_blocking(crate::updater::check_latest_release),
+            |res| {
+                let result = match res {
+                    Ok(inner) => inner,
+                    Err(e) => Err(format!("Update check task failed: {e}")),
+                };
+                Message::UpdateCheckFinished {
+                    manual: false,
+                    result,
+                }
+            },
+        );
+        (app, Task::batch([scan_task, update_task]))
+    }
+
+    fn set_window_icon_task(accent: AccentColor) -> Task<Message> {
+        let rgba = render_q_logo_rgba_accent(64, accent, false);
+        let Ok(icon) = window::icon::from_rgba(rgba, 64, 64) else {
+            return Task::none();
+        };
+        window::oldest().then(move |maybe_id| match maybe_id {
+            Some(id) => window::set_icon(id, icon.clone()),
+            None => Task::none(),
+        })
     }
 
     /// Immediately aligns all animated bars and chart series to the current snapshot
@@ -331,6 +388,19 @@ impl QatiApp {
         {
             subs.push(window::frames().map(Message::AnimFrame));
         }
+        if self.settings_open && !self.shutting_down {
+            subs.push(iced::event::listen_with(|event, _status, _window| {
+                if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) = event
+                {
+                    Some(Message::CloseSettings)
+                } else {
+                    None
+                }
+            }));
+        }
         Subscription::batch(subs)
     }
 
@@ -449,6 +519,8 @@ impl QatiApp {
                                     .push(window::oldest().map(Message::RestoreOrToggleWindow));
                             }
                             TrayAction::ToggleEngine => {
+                                let target = !running;
+                                self.pending_transition = Some((target, Instant::now()));
                                 if running {
                                     self.engine.send(EngineCommand::Stop);
                                 } else {
@@ -472,55 +544,93 @@ impl QatiApp {
                 }
 
                 let prev_accent = self.config.accent;
+                let keep_optimistic = self.engine.config_version() < self.pending_config_ver;
+                let prev_adapters: HashMap<String, (bool, bool, Option<u64>, LinkHealth)> =
+                    if keep_optimistic {
+                        self.snapshot
+                            .adapters
+                            .iter()
+                            .map(|a| {
+                                (
+                                    a.info.friendly_name.clone(),
+                                    (a.enabled, a.is_primary, a.data_cap_mb, a.health),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        HashMap::new()
+                    };
+
                 self.snapshot = self.engine.snapshot_ui(self.tab == Tab::Activity);
-                if self.engine.config_version() >= self.pending_config_ver {
+                if keep_optimistic {
+                    for a in &mut self.snapshot.adapters {
+                        if let Some(&(enabled, is_primary, data_cap_mb, health)) =
+                            prev_adapters.get(&a.info.friendly_name)
+                        {
+                            a.enabled = enabled;
+                            a.is_primary = is_primary;
+                            a.data_cap_mb = data_cap_mb;
+                            a.health = health;
+                        }
+                    }
+                } else {
                     self.config = self.engine.config();
                     self.pending_config_ver = self.engine.config_version();
+                }
+                if let Some((target, started_at)) = self.pending_transition {
+                    if self.snapshot.running == target || started_at.elapsed() > Duration::from_secs(12) {
+                        self.pending_transition = None;
+                    }
                 }
                 if self.config.accent != prev_accent {
                     self.logo_cache.clear();
                     self.chart_cache.clear();
+                    tray_tasks.push(Self::set_window_icon_task(self.config.accent));
                 }
 
                 self.prune_stale_adapter_maps();
 
-                let series_changed = self.rebuild_chart_series();
-                if series_changed {
-                    self.last_sample_at = Instant::now();
-                    self.last_frame_at = self.last_sample_at;
-                    if self.has_nonzero_chart_data() {
-                        self.scroll_phase = 0.0;
-                    } else {
-                        self.scroll_phase = 1.0;
+                if self.tab == Tab::Adapters {
+                    let series_changed = self.rebuild_chart_series();
+                    if series_changed {
+                        self.last_sample_at = Instant::now();
+                        self.last_frame_at = self.last_sample_at;
+                        if self.has_nonzero_chart_data() {
+                            self.scroll_phase = 0.0;
+                        } else {
+                            self.scroll_phase = 1.0;
+                        }
+                        self.chart_cache.clear();
                     }
-                    self.chart_cache.clear();
-                }
 
-                let mut needs_anim = series_changed && self.has_nonzero_chart_data();
-                for a in &self.snapshot.adapters {
-                    let cur_sat = self
-                        .anim_sat
-                        .get(&a.info.friendly_name)
-                        .copied()
-                        .unwrap_or(-1.0);
-                    let cur_sh = self
-                        .anim_share
-                        .get(&a.info.friendly_name)
-                        .copied()
-                        .unwrap_or(-1.0);
-                    if (a.saturation_pct - cur_sat).abs() > 0.12
-                        || (a.share_pct - cur_sh).abs() > 0.12
-                    {
+                    let mut needs_anim = series_changed && self.has_nonzero_chart_data();
+                    for a in &self.snapshot.adapters {
+                        let cur_sat = self
+                            .anim_sat
+                            .get(&a.info.friendly_name)
+                            .copied()
+                            .unwrap_or(-1.0);
+                        let cur_sh = self
+                            .anim_share
+                            .get(&a.info.friendly_name)
+                            .copied()
+                            .unwrap_or(-1.0);
+                        if (a.saturation_pct - cur_sat).abs() > 0.12
+                            || (a.share_pct - cur_sh).abs() > 0.12
+                        {
+                            needs_anim = true;
+                        }
+                    }
+                    let target_peak = self.compute_target_peak();
+                    if (target_peak - self.anim_chart_peak).abs() > 2048.0 {
                         needs_anim = true;
                     }
-                }
-                let target_peak = self.compute_target_peak();
-                if (target_peak - self.anim_chart_peak).abs() > 2048.0 {
-                    needs_anim = true;
-                }
-                if needs_anim {
-                    self.last_frame_at = Instant::now();
-                    self.anim_dirty = true;
+                    if needs_anim {
+                        self.last_frame_at = Instant::now();
+                        self.anim_dirty = true;
+                    }
+                } else {
+                    self.anim_dirty = false;
                 }
 
                 if tray_tasks.is_empty() {
@@ -539,12 +649,23 @@ impl QatiApp {
                 } else if tab == Tab::AppsAndOutput {
                     return Task::perform(
                         tokio::task::spawn_blocking(crate::process::list_running_processes),
-                        |res| Message::ProcessesLoaded(res.unwrap_or_default()),
+                        |res| match res {
+                            Ok(procs) => Message::ProcessesLoaded(procs),
+                            Err(e) => {
+                                tracing::warn!("Process scan join error: {e}");
+                                Message::ProcessesLoaded(Vec::new())
+                            }
+                        },
                     );
                 }
                 Task::none()
             }
             Message::ToggleEngine => {
+                if self.pending_transition.is_some() {
+                    return Task::none();
+                }
+                let target = !self.snapshot.running;
+                self.pending_transition = Some((target, Instant::now()));
                 if self.snapshot.running {
                     self.engine.send(EngineCommand::Stop);
                 } else {
@@ -562,6 +683,7 @@ impl QatiApp {
             }
             Message::SetOutputMode(mode) => {
                 self.config.output_mode = mode;
+                self.snapshot.status_message = format!("Output mode switched to {}", mode.title());
                 self.mark_optimistic_config_edit();
                 self.engine.send(EngineCommand::SetOutputMode(mode));
                 Task::none()
@@ -575,7 +697,7 @@ impl QatiApp {
                     tray.sync_visuals(accent, self.snapshot.running, self.snapshot.total_rx_bps);
                 }
                 self.engine.send(EngineCommand::SetAccent(accent));
-                Task::none()
+                Self::set_window_icon_task(accent)
             }
             Message::ToggleExperimentalMaster(v) => {
                 self.config.experimental.enabled = v;
@@ -720,6 +842,43 @@ impl QatiApp {
                 self.engine.send(EngineCommand::SetMinimizeToTray(v));
                 Task::none()
             }
+            Message::ToggleDiagnosticLog(v) => {
+                self.config.diagnostic_log = v;
+                self.snapshot.diag_active = v;
+                self.mark_optimistic_config_edit();
+                self.engine.set_diagnostic_log(v);
+                Task::none()
+            }
+            Message::OpenDiagLogFolder => {
+                self.engine.flush_diag();
+                let dir = crate::engine::diag_log_dir();
+                let log_file = self
+                    .engine
+                    .diag_log_path()
+                    .unwrap_or_else(|| dir.join("qati-diag.jsonl"));
+                #[cfg(windows)]
+                {
+                    let res = if log_file.is_file() {
+                        std::process::Command::new("explorer.exe")
+                            .arg(format!("/select,{}", log_file.display()))
+                            .spawn()
+                    } else {
+                        let _ = std::fs::create_dir_all(&dir);
+                        std::process::Command::new("explorer.exe").arg(&dir).spawn()
+                    };
+                    if let Err(e) = res {
+                        tracing::warn!("Failed to open diagnostic log folder: {e}");
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = std::process::Command::new("xdg-open").arg(&dir).spawn() {
+                        tracing::warn!("Failed to open diagnostic log folder: {e}");
+                    }
+                }
+                Task::none()
+            }
             Message::WhitelistInputChanged(val) => {
                 self.whitelist_input = val;
                 Task::none()
@@ -764,6 +923,7 @@ impl QatiApp {
                 Task::none()
             }
             Message::ApplySteamPreset => {
+                let mut changed = false;
                 for app in ["steam.exe", "steamwebhelper.exe", "steamservice.exe"] {
                     if !self
                         .config
@@ -772,14 +932,18 @@ impl QatiApp {
                         .any(|w| w.eq_ignore_ascii_case(app))
                     {
                         self.config.whitelist.push(app.to_string());
-                        self.mark_optimistic_config_edit();
-                        self.engine
-                            .send(EngineCommand::AddWhitelist(app.to_string()));
+                        changed = true;
                     }
+                }
+                if changed {
+                    self.mark_optimistic_config_edit();
+                    self.engine
+                        .send(EngineCommand::SetWhitelist(self.config.whitelist.clone()));
                 }
                 Task::none()
             }
             Message::ApplyDownloadManagersPreset => {
+                let mut changed = false;
                 for app in [
                     "steam.exe",
                     "steamwebhelper.exe",
@@ -796,10 +960,13 @@ impl QatiApp {
                         .any(|w| w.eq_ignore_ascii_case(app))
                     {
                         self.config.whitelist.push(app.to_string());
-                        self.mark_optimistic_config_edit();
-                        self.engine
-                            .send(EngineCommand::AddWhitelist(app.to_string()));
+                        changed = true;
                     }
+                }
+                if changed {
+                    self.mark_optimistic_config_edit();
+                    self.engine
+                        .send(EngineCommand::SetWhitelist(self.config.whitelist.clone()));
                 }
                 Task::none()
             }
@@ -809,7 +976,13 @@ impl QatiApp {
             }
             Message::RefreshProcesses => Task::perform(
                 tokio::task::spawn_blocking(crate::process::list_running_processes),
-                |res| Message::ProcessesLoaded(res.unwrap_or_default()),
+                |res| match res {
+                    Ok(procs) => Message::ProcessesLoaded(procs),
+                    Err(e) => {
+                        tracing::warn!("Process scan join error: {e}");
+                        Message::ProcessesLoaded(Vec::new())
+                    }
+                },
             ),
             Message::ProcessesLoaded(procs) => {
                 self.running_procs = procs;
@@ -863,7 +1036,12 @@ impl QatiApp {
                     tokio::task::spawn_blocking(move || {
                         eng.shutdown_blocking();
                     }),
-                    |_| Message::ShutdownComplete,
+                    |res| {
+                        if let Err(e) = res {
+                            tracing::warn!("Shutdown join error: {e}");
+                        }
+                        Message::ShutdownComplete
+                    },
                 );
                 if let Some(id) = maybe_id {
                     Task::batch([window::set_mode(id, window::Mode::Hidden), shutdown_task])
@@ -873,11 +1051,16 @@ impl QatiApp {
             }
             Message::ShutdownComplete => iced::exit(),
             Message::RestoreOrToggleWindow(maybe_id) => {
+                if self.shutting_down {
+                    return Task::none();
+                }
                 if let Some(id) = maybe_id {
                     if self.window_hidden {
                         self.window_hidden = false;
                         self.snapshot = self.engine.snapshot_ui(self.tab == Tab::Activity);
-                        self.snap_visuals_to_snapshot();
+                        if self.tab == Tab::Adapters {
+                            self.snap_visuals_to_snapshot();
+                        }
                         Task::batch([
                             window::set_mode(id, window::Mode::Windowed),
                             window::minimize(id, false),
@@ -893,10 +1076,15 @@ impl QatiApp {
                 }
             }
             Message::WindowMinimizedCheck(id, minimized) => {
+                if self.shutting_down {
+                    return Task::none();
+                }
                 if minimized.unwrap_or(false) {
                     self.window_hidden = false;
                     self.snapshot = self.engine.snapshot_ui(self.tab == Tab::Activity);
-                    self.snap_visuals_to_snapshot();
+                    if self.tab == Tab::Adapters {
+                        self.snap_visuals_to_snapshot();
+                    }
                     Task::batch([
                         window::minimize(id, false),
                         window::gain_focus(id),
@@ -906,6 +1094,55 @@ impl QatiApp {
                     self.anim_dirty = false;
                     window::set_mode(id, window::Mode::Hidden)
                 }
+            }
+            Message::OpenSettings => {
+                self.settings_open = true;
+                Task::none()
+            }
+            Message::CloseSettings => {
+                self.settings_open = false;
+                Task::none()
+            }
+            Message::CheckForUpdates => {
+                if matches!(self.update_state, UpdateState::Checking) {
+                    return Task::none();
+                }
+                self.update_state = UpdateState::Checking;
+                Task::perform(
+                    tokio::task::spawn_blocking(crate::updater::check_latest_release),
+                    |res| {
+                        let result = match res {
+                            Ok(inner) => inner,
+                            Err(e) => Err(format!("Update check task failed: {e}")),
+                        };
+                        Message::UpdateCheckFinished {
+                            manual: true,
+                            result,
+                        }
+                    },
+                )
+            }
+            Message::UpdateCheckFinished { manual, result } => {
+                self.update_state = match result {
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => UpdateState::Available(info),
+                    Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                        UpdateState::UpToDate(latest)
+                    }
+                    Err(e) => {
+                        if manual {
+                            UpdateState::Failed(e)
+                        } else {
+                            UpdateState::Idle
+                        }
+                    }
+                };
+                Task::none()
+            }
+            Message::OpenUpdateUrl(url) => {
+                if let Err(e) = crate::updater::open_release_url(&url) {
+                    tracing::warn!("Failed opening release URL {url}: {e}");
+                }
+                Task::none()
             }
         }
     }
@@ -930,12 +1167,20 @@ impl QatiApp {
         .spacing(10)
         .height(Length::Fill);
 
-        column![header, main_area]
+        let base = column![header, main_area]
             .spacing(10)
             .padding(12)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+
+        if self.settings_open {
+            stack![base, self.view_settings_modal()]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base.into()
+        }
     }
 
     fn view_header(&self) -> Element<'_, Message> {
@@ -1012,7 +1257,12 @@ impl QatiApp {
         let peak_str = format!("Peak {}", format_mbs(self.snapshot.total_peak_rx_bps));
         let tx_str = format_mbs(self.snapshot.total_tx_bps);
 
-        let toggle_btn = if self.snapshot.running {
+        let toggle_btn = if let Some((target, _)) = self.pending_transition {
+            let lbl = if target { "STARTING..." } else { "STOPPING..." };
+            button(text(lbl).font(MONO).size(12))
+                .padding([9, 16])
+                .style(pill_button_style(BG_ELEVATED, TEXT_MUTED))
+        } else if self.snapshot.running {
             button(text("STOP").font(MONO).size(13))
                 .padding([9, 20])
                 .style(pill_button_style(ACCENT_RED, TEXT_PRIMARY))
@@ -1080,7 +1330,7 @@ impl QatiApp {
             column![
                 text("DATA").size(10).color(TEXT_MUTED),
                 text(format_bytes(
-                    self.snapshot.total_rx_bytes + self.snapshot.total_tx_bytes
+                    self.snapshot.total_rx_bytes.saturating_add(self.snapshot.total_tx_bytes)
                 ))
                 .font(MONO)
                 .size(14),
@@ -1157,32 +1407,39 @@ impl QatiApp {
             .width(Length::Fill)
             .style(card_box);
 
-        let exp_toggle = toggler(self.config.experimental.enabled)
-            .label("Experimental Boost")
-            .on_toggle(Message::ToggleExperimentalMaster)
-            .style(obsidian_toggler_style(accent, false))
-            .text_size(11)
-            .size(16);
-
-        let mut swatch_row = row![text("Accent").size(11).color(TEXT_MUTED)].spacing(7);
-        for ac in AccentColor::all() {
-            let dot = accent_palette(ac).main;
-            swatch_row = swatch_row.push(
-                button(space::horizontal())
-                    .width(16)
-                    .height(16)
-                    .padding(0)
-                    .style(accent_swatch_style(dot, accent == ac))
-                    .on_press(Message::SetAccent(ac)),
+        let mut footer = column![].spacing(6).width(Length::Fill);
+        if let UpdateState::Available(ref info) = self.update_state {
+            let pal = accent_palette(accent);
+            footer = footer.push(
+                button(
+                    text(format!("Update Available: v{}", info.version))
+                        .font(MONO)
+                        .size(11),
+                )
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(pill_button_style(pal.soft, pal.main))
+                .on_press(Message::OpenSettings),
             );
         }
 
-        let tray_toggle = toggler(self.config.minimize_to_tray)
-            .label("Close to Tray")
-            .on_toggle(Message::ToggleMinimizeToTray)
-            .style(obsidian_toggler_style(accent, false))
-            .text_size(11)
-            .size(16);
+        let settings_btn = button(
+            row![
+                text("Settings").size(13),
+                space::horizontal(),
+                text(format!("v{CURRENT_VERSION}"))
+                    .font(MONO)
+                    .size(10)
+                    .color(TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([9, 12])
+        .style(pill_button_style(BG_ELEVATED, TEXT_PRIMARY))
+        .on_press(Message::OpenSettings);
+
+        footer = footer.push(settings_btn);
 
         container(
             column![
@@ -1191,9 +1448,7 @@ impl QatiApp {
                 nav_btn("Activity & Logs", Tab::Activity),
                 space::vertical(),
                 summary,
-                container(exp_toggle).padding([2, 2]),
-                container(swatch_row.align_y(Alignment::Center)).padding([2, 2]),
-                container(tray_toggle).padding([2, 2]),
+                footer,
             ]
             .spacing(6)
             .height(Length::Fill),
@@ -1553,7 +1808,7 @@ impl QatiApp {
         } else {
             "RTT —".to_string()
         };
-        let used_bytes = adapter.total_rx_bytes + adapter.total_tx_bytes;
+        let used_bytes = adapter.total_rx_bytes.saturating_add(adapter.total_tx_bytes);
         let used_text = if let Some(cap_mb) = adapter.data_cap_mb {
             format!(
                 "Used {} / {}",
@@ -1628,42 +1883,19 @@ impl QatiApp {
             .size(12)
             .padding(5);
 
-        let lan_bind = self.config.proxy_bind_addr == "0.0.0.0";
-        let lan_toggle = toggler(lan_bind)
-            .label("Allow LAN (0.0.0.0)")
-            .on_toggle(Message::ToggleProxyLan)
-            .style(obsidian_toggler_style(accent, false))
-            .text_size(12)
-            .size(16);
-
-        let sysproxy_toggle = toggler(self.config.set_system_proxy)
-            .label("Windows System Proxy")
-            .on_toggle(Message::ToggleSystemProxy)
-            .style(obsidian_toggler_style(accent, false))
-            .text_size(12)
-            .size(16);
-
-        let quic_toggle = toggler(self.config.block_quic_udp443)
-            .label("Force QUIC -> TCP (Combine Browsers)")
-            .on_toggle(Message::ToggleBlockQuic)
-            .style(obsidian_toggler_style(accent, false))
-            .text_size(12)
-            .size(16);
-
-        let mut proxy_row_1 = row![
+        let mut proxy_row = row![
             text("Proxy Port:").size(12),
             port_input,
             button(text("Apply").size(11))
                 .padding([5, 11])
                 .style(pill_button_style(BG_ELEVATED, TEXT_PRIMARY))
                 .on_press(Message::ApplyProxyPort),
-            lan_toggle,
         ]
         .spacing(12)
         .align_y(Alignment::Center);
 
         if let Some(note) = &self.proxy_port_note {
-            proxy_row_1 = proxy_row_1.push(
+            proxy_row = proxy_row.push(
                 text(note)
                     .font(MONO)
                     .size(10)
@@ -1675,14 +1907,14 @@ impl QatiApp {
             );
         }
 
-        // Two clean rows so controls NEVER clip off the right edge at 1120x760 or 940x640!
-        let proxy_row_2 = row![sysproxy_toggle, quic_toggle]
-            .spacing(20)
-            .align_y(Alignment::Center);
-
         let output_card = container(
             column![
-                text("OUTPUT MODE & ROUTING").size(12).color(TEXT_MUTED),
+                row![
+                    text("OUTPUT MODE & ROUTING").size(12).color(TEXT_MUTED),
+                    space::horizontal(),
+                    text("More options in Settings").size(10).color(TEXT_MUTED),
+                ]
+                .align_y(Alignment::Center),
                 row![
                     mode_picker,
                     text(self.config.output_mode.description())
@@ -1691,77 +1923,7 @@ impl QatiApp {
                 ]
                 .spacing(14)
                 .align_y(Alignment::Center),
-                proxy_row_1,
-                proxy_row_2,
-            ]
-            .spacing(8),
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .style(card_box);
-
-        let exp = self.config.experimental;
-        let sub_muted = !exp.enabled;
-        let mut exp_header = row![
-            text("EXPERIMENTAL BOOSTS (IRANIAN OPERATORS & HIGH-LOSS 4G)")
-                .size(12)
-                .color(TEXT_MUTED),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        if sub_muted {
-            exp_header = exp_header.push(
-                container(text("STANDBY").font(MONO).size(9))
-                    .padding([2, 6])
-                    .style(badge_box(BG_ELEVATED, TEXT_MUTED)),
-            );
-        }
-        exp_header = exp_header.push(space::horizontal()).push(
-            toggler(exp.enabled)
-                .label("Master Boost")
-                .on_toggle(Message::ToggleExperimentalMaster)
-                .style(obsidian_toggler_style(accent, false))
-                .text_size(12)
-                .size(16),
-        );
-
-        let exp_card = container(
-            column![
-                exp_header,
-                row![
-                    toggler(exp.turbo_chunking)
-                        .label("Turbo Chunking (256 KB + Slow-Chunk Killer)")
-                        .on_toggle(Message::ToggleTurboChunking)
-                        .style(obsidian_toggler_style(accent, sub_muted))
-                        .text_size(12)
-                        .size(16),
-                    space::horizontal(),
-                    toggler(exp.cdn_edge_scoring)
-                        .label("Per-Operator CDN Edge Scoring")
-                        .on_toggle(Message::ToggleCdnEdgeScoring)
-                        .style(obsidian_toggler_style(accent, sub_muted))
-                        .text_size(12)
-                        .size(16),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-                row![
-                    toggler(exp.tls_hello_split)
-                        .label("TLS ClientHello Split (Port 443)")
-                        .on_toggle(Message::ToggleTlsHelloSplit)
-                        .style(obsidian_toggler_style(accent, sub_muted))
-                        .text_size(12)
-                        .size(16),
-                    space::horizontal(),
-                    toggler(exp.parallel_dns_race)
-                        .label("Parallel DNS Racing (Carrier vs 1.1.1.1 / 8.8.8.8)")
-                        .on_toggle(Message::ToggleParallelDnsRace)
-                        .style(obsidian_toggler_style(accent, sub_muted))
-                        .text_size(12)
-                        .size(16),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
+                proxy_row,
             ]
             .spacing(8),
         )
@@ -1938,7 +2100,7 @@ impl QatiApp {
         .style(card_box);
 
         scrollable(
-            column![output_card, exp_card, whitelist_card, proc_card]
+            column![output_card, whitelist_card, proc_card]
                 .spacing(10)
                 .width(Length::Fill),
         )
@@ -1948,15 +2110,49 @@ impl QatiApp {
     }
 
     fn view_activity(&self) -> Element<'_, Message> {
-        let header = row![
+        let mut header = row![
             text("ROUTED FLOWS & LOGS").size(12).color(TEXT_MUTED),
             space::horizontal(),
-            button(text("Reset Stats & Clear").size(11))
-                .padding([6, 11])
-                .style(pill_button_style(BG_ELEVATED, TEXT_PRIMARY))
-                .on_press(Message::ResetStats),
         ]
+        .spacing(8)
         .align_y(Alignment::Center);
+
+        if self.snapshot.diag_active {
+            let mut rec_label = format!("REC {}", format_bytes(self.snapshot.diag_bytes_written));
+            if self.snapshot.diag_dropped_events > 0 {
+                rec_label.push_str(&format!(" ({} drop)", self.snapshot.diag_dropped_events));
+            }
+            header = header.push(
+                container(
+                    text(rec_label)
+                        .font(MONO)
+                        .size(10)
+                        .color(ACCENT_RED),
+                )
+                .padding([3, 7])
+                .style(badge_box(
+                    iced::Color {
+                        a: 0.14,
+                        ..ACCENT_RED
+                    },
+                    ACCENT_RED,
+                )),
+            );
+        }
+
+        header = header
+            .push(
+                button(text("Open Log").size(11))
+                    .padding([6, 11])
+                    .style(pill_button_style(BG_ELEVATED, TEXT_PRIMARY))
+                    .on_press(Message::OpenDiagLogFolder),
+            )
+            .push(
+                button(text("Reset Stats & Clear").size(11))
+                    .padding([6, 11])
+                    .style(pill_button_style(BG_ELEVATED, TEXT_PRIMARY))
+                    .on_press(Message::ResetStats),
+            );
 
         let flow_cols = row![
             text("TIME").font(MONO).size(10).color(TEXT_MUTED).width(62),
@@ -2112,6 +2308,305 @@ impl QatiApp {
 
         column![header, flows_card, logs_card]
             .spacing(10)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_settings_modal(&self) -> Element<'_, Message> {
+        let accent = self.config.accent;
+        let pal = accent_palette(accent);
+        let exp = self.config.experimental;
+        let sub_muted = !exp.enabled;
+        let lan_bind = self.config.proxy_bind_addr == "0.0.0.0";
+
+        let modal_header = row![
+            text("SETTINGS").size(13).color(TEXT_PRIMARY),
+            container(text(format!("v{CURRENT_VERSION}")).font(MONO).size(10))
+                .padding([2, 7])
+                .style(badge_box(pal.soft, pal.main)),
+            space::horizontal(),
+            button(text("Close").size(11))
+                .padding([5, 11])
+                .style(pill_button_style(BG_ELEVATED, TEXT_PRIMARY))
+                .on_press(Message::CloseSettings),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut swatch_row = row![text("Accent Color").size(12).color(TEXT_SECONDARY)]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        for ac in AccentColor::all() {
+            let dot = accent_palette(ac).main;
+            swatch_row = swatch_row.push(
+                button(space::horizontal())
+                    .width(20)
+                    .height(20)
+                    .padding(0)
+                    .style(accent_swatch_style(dot, accent == ac))
+                    .on_press(Message::SetAccent(ac)),
+            );
+        }
+        let appearance_card = container(
+            column![
+                text("APPEARANCE").size(11).color(TEXT_MUTED),
+                swatch_row,
+            ]
+            .spacing(8),
+        )
+        .padding(11)
+        .width(Length::Fill)
+        .style(card_box);
+
+        let mut diag_row = row![
+            toggler(self.config.diagnostic_log)
+                .label("Thorough Diagnostic Log (JSONL metadata)")
+                .on_toggle(Message::ToggleDiagnosticLog)
+                .style(obsidian_toggler_style(accent, false))
+                .text_size(12)
+                .size(16),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if self.snapshot.diag_active {
+            let mut rec_label = format!("REC {}", format_bytes(self.snapshot.diag_bytes_written));
+            if self.snapshot.diag_dropped_events > 0 {
+                rec_label.push_str(&format!(" ({} drop)", self.snapshot.diag_dropped_events));
+            }
+            diag_row = diag_row.push(
+                container(text(rec_label).font(MONO).size(10).color(ACCENT_RED))
+                    .padding([3, 7])
+                    .style(badge_box(
+                        iced::Color {
+                            a: 0.14,
+                            ..ACCENT_RED
+                        },
+                        ACCENT_RED,
+                    )),
+            );
+        }
+        diag_row = diag_row.push(
+            button(text("Open Log").size(11))
+                .padding([5, 10])
+                .style(pill_button_style(BG_ELEVATED, TEXT_PRIMARY))
+                .on_press(Message::OpenDiagLogFolder),
+        );
+
+        let general_card = container(
+            column![
+                text("GENERAL & NETWORKING").size(11).color(TEXT_MUTED),
+                row![
+                    toggler(self.config.minimize_to_tray)
+                        .label("Close to Tray")
+                        .on_toggle(Message::ToggleMinimizeToTray)
+                        .style(obsidian_toggler_style(accent, false))
+                        .text_size(12)
+                        .size(16),
+                    space::horizontal(),
+                    toggler(self.config.set_system_proxy)
+                        .label("Windows System Proxy")
+                        .on_toggle(Message::ToggleSystemProxy)
+                        .style(obsidian_toggler_style(accent, false))
+                        .text_size(12)
+                        .size(16),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    toggler(self.config.block_quic_udp443)
+                        .label("Force QUIC -> TCP (Browsers)")
+                        .on_toggle(Message::ToggleBlockQuic)
+                        .style(obsidian_toggler_style(accent, false))
+                        .text_size(12)
+                        .size(16),
+                    space::horizontal(),
+                    toggler(lan_bind)
+                        .label("Allow LAN (0.0.0.0)")
+                        .on_toggle(Message::ToggleProxyLan)
+                        .style(obsidian_toggler_style(accent, false))
+                        .text_size(12)
+                        .size(16),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                diag_row,
+            ]
+            .spacing(9),
+        )
+        .padding(11)
+        .width(Length::Fill)
+        .style(card_box);
+
+        let mut exp_header = row![text("EXPERIMENTAL BOOSTS").size(11).color(TEXT_MUTED)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if sub_muted {
+            exp_header = exp_header.push(
+                container(text("STANDBY").font(MONO).size(9))
+                    .padding([2, 6])
+                    .style(badge_box(BG_ELEVATED, TEXT_MUTED)),
+            );
+        }
+        exp_header = exp_header.push(space::horizontal()).push(
+            toggler(exp.enabled)
+                .label("Master Boost")
+                .on_toggle(Message::ToggleExperimentalMaster)
+                .style(obsidian_toggler_style(accent, false))
+                .text_size(12)
+                .size(16),
+        );
+
+        let exp_card = container(
+            column![
+                exp_header,
+                toggler(exp.turbo_chunking)
+                    .label("Turbo Chunking (256 KB + Slow-Chunk Killer)")
+                    .on_toggle(Message::ToggleTurboChunking)
+                    .style(obsidian_toggler_style(accent, sub_muted))
+                    .text_size(12)
+                    .size(16),
+                toggler(exp.cdn_edge_scoring)
+                    .label("Per-Operator CDN Edge Scoring")
+                    .on_toggle(Message::ToggleCdnEdgeScoring)
+                    .style(obsidian_toggler_style(accent, sub_muted))
+                    .text_size(12)
+                    .size(16),
+                toggler(exp.tls_hello_split)
+                    .label("TLS ClientHello Split (Port 443)")
+                    .on_toggle(Message::ToggleTlsHelloSplit)
+                    .style(obsidian_toggler_style(accent, sub_muted))
+                    .text_size(12)
+                    .size(16),
+                toggler(exp.parallel_dns_race)
+                    .label("Parallel DNS Racing (Carrier vs 1.1.1.1 / 8.8.8.8)")
+                    .on_toggle(Message::ToggleParallelDnsRace)
+                    .style(obsidian_toggler_style(accent, sub_muted))
+                    .text_size(12)
+                    .size(16),
+            ]
+            .spacing(8),
+        )
+        .padding(11)
+        .width(Length::Fill)
+        .style(card_box);
+
+        let mut updates_col = column![
+            row![
+                text("UPDATES").size(11).color(TEXT_MUTED),
+                space::horizontal(),
+                text(format!("Installed: v{CURRENT_VERSION}"))
+                    .font(MONO)
+                    .size(10)
+                    .color(TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(7);
+
+        let is_checking = matches!(self.update_state, UpdateState::Checking);
+        let mut update_actions = row![].spacing(8).align_y(Alignment::Center);
+
+        match &self.update_state {
+            UpdateState::Checking => {
+                updates_col = updates_col.push(
+                    text("Checking GitHub Releases...")
+                        .size(12)
+                        .color(TEXT_SECONDARY),
+                );
+            }
+            UpdateState::UpToDate(latest) => {
+                updates_col = updates_col.push(
+                    text(format!("You are on the latest release (v{latest})."))
+                        .size(12)
+                        .color(ACCENT_GREEN),
+                );
+            }
+            UpdateState::Available(info) => {
+                let date_tag = info
+                    .published_at
+                    .as_deref()
+                    .map(|d| format!(" • {d}"))
+                    .unwrap_or_default();
+                updates_col = updates_col.push(
+                    text(format!("Update available: {} ({}){date_tag}", info.name, info.tag_name))
+                        .size(12)
+                        .color(pal.main),
+                );
+                if let Some(ref notes) = info.notes_summary {
+                    updates_col = updates_col.push(text(notes).size(11).color(TEXT_SECONDARY));
+                }
+                update_actions = update_actions.push(
+                    button(text("Download Update").size(11))
+                        .padding([6, 12])
+                        .style(pill_button_style(pal.main, pal.on_main))
+                        .on_press(Message::OpenUpdateUrl(info.html_url.clone())),
+                );
+            }
+            UpdateState::Failed(err) => {
+                updates_col = updates_col.push(
+                    text(format!("Update check failed: {err}"))
+                        .size(11)
+                        .color(ACCENT_AMBER),
+                );
+            }
+            UpdateState::Idle => {
+                updates_col = updates_col.push(
+                    text("Checks GitHub Releases automatically on startup.")
+                        .size(11)
+                        .color(TEXT_MUTED),
+                );
+            }
+        }
+
+        let check_btn = button(
+            text(if is_checking {
+                "Checking..."
+            } else {
+                "Check for Updates"
+            })
+            .size(11),
+        )
+        .padding([6, 12])
+        .style(pill_button_style(BG_ELEVATED, TEXT_PRIMARY))
+        .on_press_maybe((!is_checking).then_some(Message::CheckForUpdates));
+
+        update_actions = update_actions.push(check_btn);
+        updates_col = updates_col.push(update_actions);
+
+        let updates_card = container(updates_col)
+            .padding(11)
+            .width(Length::Fill)
+            .style(card_box);
+
+        let modal_card = container(
+            column![
+                modal_header,
+                scrollable(
+                    column![appearance_card, general_card, exp_card, updates_card]
+                        .spacing(10)
+                        .width(Length::Fill),
+                )
+                .height(Length::Shrink)
+                .style(obsidian_scrollable_style),
+            ]
+            .spacing(12),
+        )
+        .width(540)
+        .max_height(560)
+        .padding(16)
+        .style(modal_card_box(accent));
+
+        let backdrop = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(modal_backdrop_box),
+        )
+        .on_press(Message::CloseSettings);
+
+        stack![backdrop, center(opaque(modal_card)).padding(20)]
+            .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }

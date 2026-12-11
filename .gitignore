@@ -5,3 +5,4 @@
 *.tmp
 *.zip
 .DS_Store
+/mutants.out*

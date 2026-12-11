@@ -1,0 +1,13 @@
+test_tool = "nextest"
+timeout_multiplier = 3.0
+minimum_test_timeout = 30
+exclude_globs = [
+    "src/main.rs",
+    "src/ui/**",
+    "src/tray.rs",
+    "src/benchmark.rs",
+    "src/sysproxy.rs",
+    "build.rs",
+    "tests/**",
+    "vendor/ipstack/tests/**",
+]

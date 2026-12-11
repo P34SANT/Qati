@@ -39,16 +39,19 @@ pub struct IpStackUnknownTransport {
 }
 
 impl IpStackUnknownTransport {
-    pub(crate) fn new(src_addr: IpAddr, dst_addr: IpAddr, payload: Vec<u8>, ip: &IpHeader, mtu: u16, packet_sender: PacketSender) -> Self {
-        let protocol = match ip {
-            IpHeader::Ipv4(ip) => ip.protocol,
-            IpHeader::Ipv6(ip) => ip.next_header,
-        };
+    pub(crate) fn new(
+        src_addr: IpAddr,
+        dst_addr: IpAddr,
+        payload: Vec<u8>,
+        ip_protocol: IpNumber,
+        mtu: u16,
+        packet_sender: PacketSender,
+    ) -> Self {
         IpStackUnknownTransport {
             src_addr,
             dst_addr,
             payload,
-            protocol,
+            protocol: ip_protocol,
             mtu,
             packet_sender,
         }
@@ -171,16 +174,23 @@ impl IpStackUnknownTransport {
         match (self.dst_addr, self.src_addr) {
             (std::net::IpAddr::V4(dst), std::net::IpAddr::V4(src)) => {
                 let mut ip_h = Ipv4Header::new(0, TTL, self.protocol, dst.octets(), src.octets()).map_err(IpStackError::from)?;
-                let line_buffer = self.mtu.saturating_sub(ip_h.header_len() as u16);
+                let line_buffer = self.mtu.saturating_sub(ip_h.header_len() as u16) as usize;
+                if line_buffer == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "MTU too small for IPv4 header",
+                    ));
+                }
 
-                let p = if payload.len() > line_buffer as usize {
-                    payload.drain(0..line_buffer as usize).collect::<Vec<u8>>()
+                let p = if payload.len() > line_buffer {
+                    payload.drain(0..line_buffer).collect::<Vec<u8>>()
                 } else {
                     std::mem::take(payload)
                 };
                 ip_h.set_payload_len(p.len()).map_err(IpStackError::from)?;
                 Ok(NetworkPacket {
                     ip: IpHeader::Ipv4(ip_h),
+                    ip_protocol: self.protocol,
                     transport: TransportHeader::Unknown,
                     payload: Some(SharedPayload::from_vec(p)),
                 })
@@ -195,20 +205,27 @@ impl IpStackUnknownTransport {
                     source: dst.octets(),
                     destination: src.octets(),
                 };
-                let line_buffer = self.mtu.saturating_sub(ip_h.header_len() as u16);
-                let p = if payload.len() > line_buffer as usize {
-                    payload.drain(0..line_buffer as usize).collect::<Vec<u8>>()
+                let line_buffer = self.mtu.saturating_sub(ip_h.header_len() as u16) as usize;
+                if line_buffer == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "MTU too small for IPv6 header",
+                    ));
+                }
+                let p = if payload.len() > line_buffer {
+                    payload.drain(0..line_buffer).collect::<Vec<u8>>()
                 } else {
                     std::mem::take(payload)
                 };
                 ip_h.set_payload_length(p.len()).map_err(IpStackError::from)?;
                 Ok(NetworkPacket {
                     ip: IpHeader::Ipv6(ip_h),
+                    ip_protocol: self.protocol,
                     transport: TransportHeader::Unknown,
                     payload: Some(SharedPayload::from_vec(p)),
                 })
             }
-            _ => unreachable!(),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "IP version mismatch")),
         }
     }
 }

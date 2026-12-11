@@ -18,8 +18,15 @@ pub fn render_q_logo_rgba(size: u32, active_dot: bool) -> Vec<u8> {
 }
 
 pub fn render_q_logo_rgba_accent(size: u32, accent: AccentColor, active_dot: bool) -> Vec<u8> {
-    let s = size.max(16) as usize;
-    let mut rgba = vec![0u8; s * s * 4];
+    if size == 0 {
+        return Vec::new();
+    }
+    let s = size as usize;
+    let len = s
+        .checked_mul(s)
+        .and_then(|px| px.checked_mul(4))
+        .expect("logo dimensions overflow");
+    let mut rgba = vec![0u8; len];
     let sf = s as f32;
     let cx = (sf - 1.0) * 0.5;
     let cy = (sf - 1.0) * 0.5;

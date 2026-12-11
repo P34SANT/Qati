@@ -91,13 +91,13 @@ pub fn series_color(accent: AccentColor, adapter_idx: usize) -> Color {
         color!(0xF4F4F5), // Crisp White
     ];
     let p_main = accent_palette(accent).main;
-    let mut filtered = [Color::WHITE; 5];
+    let mut filtered = [Color::WHITE; 6];
     let mut len = 0usize;
     for c in POOL {
         let same = (c.r - p_main.r).abs() < 0.05
             && (c.g - p_main.g).abs() < 0.05
             && (c.b - p_main.b).abs() < 0.05;
-        if !same && len < 5 {
+        if !same && len < filtered.len() {
             filtered[len] = c;
             len += 1;
         }
@@ -124,6 +124,27 @@ pub fn surface_box(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_SURFACE)),
         border: border::rounded(8).width(1).color(BORDER_SUBTLE),
+        ..Default::default()
+    }
+}
+
+pub fn modal_backdrop_box(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.64))),
+        ..Default::default()
+    }
+}
+
+pub fn modal_card_box(accent: AccentColor) -> impl Fn(&Theme) -> container::Style {
+    let border_col = accent_palette(accent).border_dim;
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(BG_SURFACE)),
+        border: border::rounded(12).width(1).color(border_col),
+        shadow: Shadow {
+            color: Color::from_rgba8(0, 0, 0, 0.75),
+            offset: Vector::new(0.0, 12.0),
+            blur_radius: 28.0,
+        },
         ..Default::default()
     }
 }

@@ -1,6 +1,6 @@
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 
-const MAX_DIFF: u32 = u32::MAX / 2;
+const HALF_RANGE: u32 = 0x8000_0000;
 
 /// A TCP sequence number that persents a 32-bit unsigned integer, suppport overflow comparison and arithmetic.
 #[derive(Eq, PartialEq, Debug, Copy, Clone, Hash, Default)]
@@ -68,10 +68,14 @@ impl Ord for SeqNum {
         let diff = self.0.wrapping_sub(other.0);
         if diff == 0 {
             std::cmp::Ordering::Equal
-        } else if diff < MAX_DIFF {
+        } else if diff < HALF_RANGE {
             std::cmp::Ordering::Greater
-        } else {
+        } else if diff > HALF_RANGE {
             std::cmp::Ordering::Less
+        } else {
+            // Exact half-circle antipodes (`diff == 2^31`): tie-break deterministically so
+            // `Ord` remains strictly antisymmetric (`a.cmp(&b) == b.cmp(&a).reverse()`).
+            self.0.cmp(&other.0)
         }
     }
 }
@@ -133,9 +137,35 @@ impl SubAssign<u32> for SeqNum {
 }
 
 impl SeqNum {
+    #[inline]
     pub fn distance(&self, other: Self) -> u32 {
         let diff = self.0.wrapping_sub(other.0);
-        if diff <= MAX_DIFF { diff } else { u32::MAX - diff + 1 }
+        diff.min(diff.wrapping_neg())
+    }
+
+    #[inline]
+    pub fn wrapping_lt(self, other: Self) -> bool {
+        (self.0.wrapping_sub(other.0) as i32) < 0
+    }
+
+    #[inline]
+    pub fn wrapping_le(self, other: Self) -> bool {
+        (self.0.wrapping_sub(other.0) as i32) <= 0
+    }
+
+    #[inline]
+    pub fn wrapping_gt(self, other: Self) -> bool {
+        (self.0.wrapping_sub(other.0) as i32) > 0
+    }
+
+    #[inline]
+    pub fn wrapping_ge(self, other: Self) -> bool {
+        (self.0.wrapping_sub(other.0) as i32) >= 0
+    }
+
+    #[inline]
+    pub fn in_window(self, base: Self, len: u32) -> bool {
+        self.0.wrapping_sub(base.0) < len
     }
 }
 
@@ -159,8 +189,9 @@ fn test_seq_num_near_overflow() {
 
 #[test]
 fn test_seq_num_near_max_diff() {
-    let a = SeqNum(MAX_DIFF - 1);
-    let mut b = SeqNum(MAX_DIFF + 1);
+    let mid = HALF_RANGE - 1;
+    let a = SeqNum(mid - 1);
+    let mut b = SeqNum(mid + 1);
 
     assert!(a < b);
     assert!(b > a);
@@ -172,5 +203,15 @@ fn test_seq_num_near_max_diff() {
     b -= 10;
     assert_eq!(b.distance(a), 5);
 
-    assert_eq!(b, SeqNum(MAX_DIFF - 6));
+    assert_eq!(b, SeqNum(mid - 6));
+
+    // Exact 0x7FFF_FFFF and 0x8000_0000 boundary antisymmetry check
+    let z = SeqNum(0);
+    let x = SeqNum(0x7FFF_FFFF);
+    let y = SeqNum(0x8000_0000);
+    assert_eq!(z.cmp(&x), x.cmp(&z).reverse());
+    assert_eq!(z.cmp(&y), y.cmp(&z).reverse());
+    assert_eq!(z.distance(x), 0x7FFF_FFFF);
+    assert_eq!(z.distance(y), 0x8000_0000);
+    assert_eq!(y.distance(z), 0x8000_0000);
 }

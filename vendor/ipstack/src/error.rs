@@ -31,9 +31,9 @@ pub enum IpStackError {
     #[error("Accept Error")]
     AcceptError,
 
-    /// Error sending data through a channel.
-    #[error("Send Error {0}")]
-    SendError(#[from] Box<tokio::sync::mpsc::error::SendError<crate::stream::IpStackStream>>),
+    /// Error sending a stream through a channel.
+    #[error("Send Error: {0}")]
+    SendError(String),
 
     /// Invalid MTU size. The minimum MTU is 1280 bytes to comply with IPv6 standards.
     #[error("Invalid MTU size: {0} (bytes). Minimum MTU is 1280 bytes.")]
@@ -42,17 +42,9 @@ pub enum IpStackError {
 
 impl From<tokio::sync::mpsc::error::SendError<crate::stream::IpStackStream>> for IpStackError {
     fn from(e: tokio::sync::mpsc::error::SendError<crate::stream::IpStackStream>) -> Self {
-        IpStackError::SendError(Box::new(e))
+        IpStackError::SendError(e.to_string())
     }
 }
-
-// Safety: All variants of IpStackError either contain no data or wrap types that are `Send`.
-// This ensures that IpStackError as a whole is safe to send between threads.
-unsafe impl Send for IpStackError {}
-
-// Safety: All variants of IpStackError either contain no data or wrap types that are `Sync`.
-// This ensures that IpStackError as a whole is safe to share between threads.
-unsafe impl Sync for IpStackError {}
 
 impl From<IpStackError> for std::io::Error {
     fn from(e: IpStackError) -> Self {
@@ -69,3 +61,13 @@ impl From<IpStackError> for std::io::Error {
 ///
 /// [`Result`]: std::result::Result
 pub type Result<T, E = IpStackError> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::IpStackError;
+
+    const _: fn() = || {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<IpStackError>();
+    };
+}

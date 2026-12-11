@@ -4,7 +4,10 @@ use crate::config::{AdapterPref, SchedulerMode};
 use crate::process::RoutePolicy;
 use crate::telemetry::{AdapterTelemetry, LinkHealth, HISTORY_LEN};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -32,6 +35,7 @@ pub struct BanditStats {
 #[derive(Debug)]
 pub struct LinkState {
     pub info: AdapterInfo,
+    live_info: RwLock<AdapterInfo>,
     pub enabled: AtomicBool,
     pub is_primary: AtomicBool,
     pub weight: AtomicU32,
@@ -88,6 +92,7 @@ impl LinkState {
         }
         let w = pref.weight.clamp(1, 10);
         Self {
+            live_info: RwLock::new(info.clone()),
             info,
             enabled: AtomicBool::new(pref.enabled),
             is_primary: AtomicBool::new(pref.is_primary),
@@ -130,6 +135,13 @@ impl LinkState {
             rx_history: Mutex::new(hist),
             probe_status: Mutex::new(None),
         }
+    }
+
+    pub fn current_info(&self) -> AdapterInfo {
+        self.live_info
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.info.clone())
     }
 
     pub fn add_rx_bytes(&self, n: u64) {
@@ -214,7 +226,10 @@ impl LinkState {
         if cap_mb == 0 {
             return false;
         }
-        let used = self.rx_bytes_total.load(Relaxed) + self.tx_bytes_total.load(Relaxed);
+        let used = self
+            .rx_bytes_total
+            .load(Relaxed)
+            .saturating_add(self.tx_bytes_total.load(Relaxed));
         used >= cap_mb.saturating_mul(1024 * 1024)
     }
 
@@ -259,6 +274,7 @@ impl Drop for DialGuard {
 pub struct ConnGuard {
     link: Arc<LinkState>,
     is_bulk: AtomicBool,
+    bulk_mu: Mutex<()>,
 }
 
 impl ConnGuard {
@@ -267,14 +283,31 @@ impl ConnGuard {
         Self {
             link,
             is_bulk: AtomicBool::new(false),
+            bulk_mu: Mutex::new(()),
         }
     }
 
     /// Promotes this flow to a bulk transfer once it has moved >= 64 KB so idle
     /// keep-alive sockets never distort scheduler load balancing.
     pub fn mark_bulk(&self) {
-        if !self.is_bulk.swap(true, Relaxed) {
-            self.link.active_bulk_conns.fetch_add(1, Relaxed);
+        if !self.is_bulk.load(Acquire) {
+            let _g = self.bulk_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.is_bulk.load(Relaxed) {
+                self.link.active_bulk_conns.fetch_add(1, Relaxed);
+                self.is_bulk.store(true, Release);
+            }
+        }
+    }
+
+    /// Demotes an idle flow out of bulk accounting so parked HTTP Keep-Alive sockets
+    /// do not keep an adapter artificially saturated against `target_bulk_cap`.
+    pub fn unmark_bulk(&self) {
+        if self.is_bulk.load(Acquire) {
+            let _g = self.bulk_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_bulk.load(Relaxed) {
+                self.link.active_bulk_conns.fetch_sub(1, Relaxed);
+                self.is_bulk.store(false, Release);
+            }
         }
     }
 }
@@ -282,15 +315,27 @@ impl ConnGuard {
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.link.active_conns.fetch_sub(1, Relaxed);
-        if self.is_bulk.load(Relaxed) {
-            self.link.active_bulk_conns.fetch_sub(1, Relaxed);
-        }
+        self.unmark_bulk();
     }
+}
+
+pub struct AdapterSnapshotSummary {
+    pub adapters: Vec<AdapterTelemetry>,
+    pub total_rx_bps: u64,
+    pub total_tx_bps: u64,
+    pub total_peak_rx_bps: u64,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub total_active_conns: usize,
+    pub total_rx_history: Vec<u64>,
+    pub total_tx_history: Vec<u64>,
 }
 
 pub struct Scheduler {
     mode: RwLock<SchedulerMode>,
     links: RwLock<Vec<Arc<LinkState>>>,
+    sync_lock: Mutex<()>,
+    deficit_lock: Mutex<()>,
     rr_cursor: AtomicUsize,
     total_peak_rx_bps: AtomicU64,
     total_rx_history: Mutex<VecDeque<u64>>,
@@ -309,6 +354,8 @@ impl Scheduler {
         Arc::new(Self {
             mode: RwLock::new(mode),
             links: RwLock::new(Vec::new()),
+            sync_lock: Mutex::new(()),
+            deficit_lock: Mutex::new(()),
             rr_cursor: AtomicUsize::new(0),
             total_peak_rx_bps: AtomicU64::new(0),
             total_rx_history: Mutex::new(rx_hist),
@@ -334,6 +381,7 @@ impl Scheduler {
     /// Synchronize detected adapters with user preferences while preserving live byte counters,
     /// BBR filters, bandit statistics, and sparkline history.
     pub fn sync_adapters(&self, adapters: &[AdapterInfo], prefs: &HashMap<String, AdapterPref>) {
+        let _sync_guard = self.sync_lock.lock();
         let existing: HashMap<String, Arc<LinkState>> = self
             .links
             .read()
@@ -361,13 +409,14 @@ impl Scheduler {
             }
 
             if let Some(prev) = existing.get(&adapter.friendly_name) {
-                // Keep the exact same Arc<LinkState> across Wi-Fi link_speed / metric fluctuations
-                // so live active_conns & active_bulk_conns counters are never orphaned.
-                let same_routing_identity = prev.info.if_index == adapter.if_index
-                    && prev.info.ipv4 == adapter.ipv4
-                    && prev.info.gateway == adapter.gateway
-                    && prev.info.dns_servers == adapter.dns_servers;
-                if same_routing_identity {
+                // Keep the exact same Arc<LinkState> when bind identity (if_index + ipv4) is
+                // unchanged so DHCP DNS/gateway/metric refreshes never orphan live ConnGuards.
+                let same_bind_identity = prev.info.if_index == adapter.if_index
+                    && prev.info.ipv4 == adapter.ipv4;
+                if same_bind_identity {
+                    if let Ok(mut info_guard) = prev.live_info.write() {
+                        *info_guard = adapter.clone();
+                    }
                     prev.enabled.store(pref.enabled, Relaxed);
                     prev.is_primary.store(pref.is_primary, Relaxed);
                     prev.weight.store(pref.weight.clamp(1, 10), Relaxed);
@@ -519,6 +568,7 @@ impl Scheduler {
         if policy == RoutePolicy::BypassPrimary {
             let mut out = Vec::with_capacity(links.len());
             // Prefer the user's designated Primary NIC if healthy, then lowest-metric healthy physical NIC.
+            // Never bypass explicit `enabled == false` or `data_cap_mb` exhaustion.
             if let Some(primary) = links
                 .iter()
                 .find(|l| {
@@ -542,6 +592,16 @@ impl Scheduler {
                     links
                         .iter()
                         .filter(|l| {
+                            l.enabled.load(Relaxed)
+                                && !l.is_cap_reached()
+                                && !l.is_in_cooldown(now)
+                        })
+                        .min_by_key(|l| l.info.metric)
+                })
+                .or_else(|| {
+                    links
+                        .iter()
+                        .filter(|l| {
                             !l.info.kind.is_virtual()
                                 && l.enabled.load(Relaxed)
                                 && !l.is_cap_reached()
@@ -551,11 +611,8 @@ impl Scheduler {
                 .or_else(|| {
                     links
                         .iter()
-                        .filter(|l| !l.info.kind.is_virtual())
-                        .min_by_key(|l| l.info.metric)
+                        .find(|l| l.enabled.load(Relaxed) && !l.is_cap_reached())
                 })
-                .or_else(|| links.iter().find(|l| l.enabled.load(Relaxed)))
-                .or_else(|| links.first())
             {
                 out.push(primary.clone());
             }
@@ -629,27 +686,35 @@ impl Scheduler {
                 eligible = keyed.into_iter().map(|(_, l)| l).collect();
             }
             SchedulerMode::DeficitByteFair => {
-                let all_exhausted = eligible.iter().all(|l| {
-                    l.byte_deficit_kb.load(Relaxed)
-                        - (l.inflight_dials.load(Relaxed) as i64 * 1024)
-                        <= 0
-                });
-                if all_exhausted {
-                    for link in &eligible {
-                        let w = link.weight.load(Relaxed).max(1) as i64;
-                        let quantum = w * 256;
-                        let max_def = w * 2048;
-                        let _ = link.byte_deficit_kb.fetch_update(Relaxed, Relaxed, |cur| {
-                            Some((cur + quantum).min(max_def))
-                        });
+                if let Ok(_guard) = self.deficit_lock.lock() {
+                    let all_exhausted = eligible.iter().all(|l| {
+                        let dials_pen =
+                            (l.inflight_dials.load(Relaxed) as i64).saturating_mul(1024);
+                        l.byte_deficit_kb.load(Relaxed).saturating_sub(dials_pen) <= 0
+                    });
+                    if all_exhausted {
+                        for link in &eligible {
+                            let w = link.weight.load(Relaxed).max(1) as i64;
+                            let quantum = w.saturating_mul(256);
+                            let max_def = w.saturating_mul(2048);
+                            let _ = link.byte_deficit_kb.fetch_update(Relaxed, Relaxed, |cur| {
+                                Some(cur.saturating_add(quantum).min(max_def))
+                            });
+                        }
                     }
                 }
                 let mut keyed: Vec<(i64, Arc<LinkState>)> = eligible
                     .into_iter()
                     .map(|l| {
-                        let base = l.byte_deficit_kb.load(Relaxed)
-                            - (l.inflight_dials.load(Relaxed) as i64 * 1024)
-                            - (l.active_bulk_conns.load(Relaxed) as i64 * 512);
+                        let dials_pen =
+                            (l.inflight_dials.load(Relaxed) as i64).saturating_mul(1024);
+                        let bulk_pen =
+                            (l.active_bulk_conns.load(Relaxed) as i64).saturating_mul(512);
+                        let base = l
+                            .byte_deficit_kb
+                            .load(Relaxed)
+                            .saturating_sub(dials_pen)
+                            .saturating_sub(bulk_pen);
                         let bloat_pen = ((l.bloat_ratio() - 1.0).max(0.0) * 1500.0) as i64;
                         let cap_pen = if l.effective_load() >= l.target_bulk_cap.load(Relaxed).max(2)
                         {
@@ -658,10 +723,15 @@ impl Scheduler {
                             0
                         };
                         let drain_pen = if l.is_soft_drained(now) { 100_000 } else { 0 };
-                        (base - bloat_pen - cap_pen - drain_pen, l)
+                        (
+                            base.saturating_sub(bloat_pen)
+                                .saturating_sub(cap_pen)
+                                .saturating_sub(drain_pen),
+                            l,
+                        )
                     })
                     .collect();
-                keyed.sort_by(|a, b| b.0.cmp(&a.0));
+                keyed.sort_by_key(|k| std::cmp::Reverse(k.0));
                 eligible = keyed.into_iter().map(|(_, l)| l).collect();
             }
         }
@@ -684,7 +754,7 @@ impl Scheduler {
         let rtt = rtt_ms.max(1);
         link.consecutive_fails.store(0, Relaxed);
         link.cooldown_until_ms.store(0, Relaxed);
-        let first_rtt = !link.has_rtt_sample.swap(true, Relaxed);
+        let first_rtt = !link.has_rtt_sample.load(Acquire);
 
         let prev_ewma = link.ewma_rtt_ms.load(Relaxed);
         let next_ewma = if first_rtt || prev_ewma == 0 {
@@ -716,6 +786,7 @@ impl Scheduler {
                 }
             }
         }
+        link.has_rtt_sample.store(true, Release);
     }
 
     /// Records a dedicated background CONGA probe RTT against the adapter's fixed probe target.
@@ -725,9 +796,7 @@ impl Scheduler {
         let rtt = rtt_ms.max(1);
         link.consecutive_fails.store(0, Relaxed);
         link.cooldown_until_ms.store(0, Relaxed);
-        link.has_rtt_sample.store(true, Relaxed);
         link.last_probe_ok_ms.store(now_ms(), Relaxed);
-        link.probe_seq.fetch_add(1, Relaxed);
 
         let prev_ewma = link.probe_ewma_rtt_ms.load(Relaxed);
         let next_ewma = if prev_ewma == 0 {
@@ -757,6 +826,8 @@ impl Scheduler {
                 link.probe_rtprop_ms.store(min_rtt.max(5), Relaxed);
             }
         }
+        link.has_rtt_sample.store(true, Release);
+        link.probe_seq.fetch_add(1, Release);
     }
 
     pub fn record_connect_failure(&self, link: &LinkState) {
@@ -780,16 +851,18 @@ impl Scheduler {
 
             let delta_rx = rx_now.saturating_sub(rx_prev);
             let delta_tx = tx_now.saturating_sub(tx_prev);
-            let raw_delta_bps = (((delta_rx + delta_tx) as f64) / secs) as u64;
+            let delta_total = delta_rx.saturating_add(delta_tx);
+            let raw_delta_bps = ((delta_total as f64) / secs) as u64;
             link.recent_delta_bps.store(raw_delta_bps, Relaxed);
 
             // Update Byte-Deficit DWRR budget: deduct transferred KB and add modest time quantum.
-            let delta_kb = ((delta_rx + delta_tx) / 1024) as i64;
+            let delta_kb = (delta_total / 1024).min(i64::MAX as u64) as i64;
             let w = link.weight.load(Relaxed).max(1) as i64;
-            let max_def = w * 2048;
-            let min_def = -4096 * w;
+            let max_def = w.saturating_mul(2048);
+            let min_def = (-4096i64).saturating_mul(w);
+            let quantum = w.saturating_mul(64);
             let _ = link.byte_deficit_kb.fetch_update(Relaxed, Relaxed, |cur| {
-                Some((cur - delta_kb + w * 64).clamp(min_def, max_def))
+                Some(cur.saturating_sub(delta_kb).saturating_add(quantum).clamp(min_def, max_def))
             });
 
             let win_rx = push_and_average_window(&link.rx_buckets, delta_rx, secs);
@@ -806,26 +879,31 @@ impl Scheduler {
 
             link.rx_bps.store(smoothed_rx, Relaxed);
             link.tx_bps.store(smoothed_tx, Relaxed);
-            total_rx_bps += smoothed_rx;
-            total_tx_bps += smoothed_tx;
+            total_rx_bps = total_rx_bps.saturating_add(smoothed_rx);
+            total_tx_bps = total_tx_bps.saturating_add(smoothed_tx);
 
             // Update BBR BtlBw rolling max over 60s window.
-            let win_total = win_rx + win_tx;
-            if win_total > 0 {
-                link.has_bw_sample.store(true, Relaxed);
-            }
+            let win_total = win_rx.saturating_add(win_tx);
+            let had_bw = if win_total > 0 {
+                true
+            } else {
+                link.has_bw_sample.load(Acquire)
+            };
             if let Ok(mut bw_win) = link.btlbw_window.lock() {
                 if bw_win.len() >= BTLBW_WINDOW_BUCKETS {
                     bw_win.pop_front();
                 }
                 bw_win.push_back(win_total);
                 let max_bw = bw_win.iter().copied().max().unwrap_or(0);
-                let floor = if link.has_bw_sample.load(Relaxed) {
+                let floor = if had_bw {
                     MIN_BTLBW_FLOOR_BPS
                 } else {
                     DEFAULT_BTLBW_FLOOR_BPS
                 };
                 link.btlbw_bps.store(max_bw.max(floor), Relaxed);
+            }
+            if win_total > 0 {
+                link.has_bw_sample.store(true, Release);
             }
 
             // Online bandit feedback for active steady bulk flows (normalized per-flow,
@@ -875,8 +953,17 @@ impl Scheduler {
             link.tx_bps.store(0, Relaxed);
             link.recent_delta_bps.store(u64::MAX, Relaxed);
             link.btlbw_bps.store(DEFAULT_BTLBW_FLOOR_BPS, Relaxed);
-            link.has_bw_sample.store(false, Relaxed);
-            link.has_rtt_sample.store(false, Relaxed);
+            link.has_bw_sample.store(false, Release);
+            link.has_rtt_sample.store(false, Release);
+            link.rtprop_ms.store(35, Relaxed);
+            link.peak_rtt_ms.store(40, Relaxed);
+            link.ewma_rtt_ms.store(40, Relaxed);
+            link.probe_rtprop_ms.store(0, Relaxed);
+            link.probe_peak_rtt_ms.store(0, Relaxed);
+            link.probe_ewma_rtt_ms.store(0, Relaxed);
+            link.probe_seq.store(0, Release);
+            link.last_probe_ok_ms.store(0, Relaxed);
+            link.set_probe_status(None);
             link.target_bulk_cap.store(6, Relaxed);
             link.soft_drain_until_ms.store(0, Relaxed);
             link.cooldown_until_ms.store(0, Relaxed);
@@ -892,6 +979,12 @@ impl Scheduler {
                 b.clear();
             }
             if let Ok(mut b) = link.btlbw_window.lock() {
+                b.clear();
+            }
+            if let Ok(mut b) = link.rtprop_window.lock() {
+                b.clear();
+            }
+            if let Ok(mut b) = link.probe_rtprop_window.lock() {
                 b.clear();
             }
             if let Ok(mut b) = link.bandit.lock() {
@@ -918,19 +1011,7 @@ impl Scheduler {
         }
     }
 
-    pub fn snapshot_adapters(
-        &self,
-    ) -> (
-        Vec<AdapterTelemetry>,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        usize,
-        Vec<u64>,
-        Vec<u64>,
-    ) {
+    pub fn snapshot_adapters(&self) -> AdapterSnapshotSummary {
         let now = now_ms();
         let links = self.all_links();
         let mut out = Vec::with_capacity(links.len());
@@ -955,24 +1036,25 @@ impl Scheduler {
                 .map(|g| g.iter().copied().collect())
                 .unwrap_or_else(|_| vec![0; HISTORY_LEN]);
 
-            total_rx_bps += rx_bps;
-            total_tx_bps += tx_bps;
-            total_rx_bytes += rx_bytes;
-            total_tx_bytes += tx_bytes;
-            total_conns += active_conns;
+            total_rx_bps = total_rx_bps.saturating_add(rx_bps);
+            total_tx_bps = total_tx_bps.saturating_add(tx_bps);
+            total_rx_bytes = total_rx_bytes.saturating_add(rx_bytes);
+            total_tx_bytes = total_tx_bytes.saturating_add(tx_bytes);
+            total_conns = total_conns.saturating_add(active_conns);
 
-            let has_bw = link.has_bw_sample.load(Relaxed);
-            let has_rtt = link.has_rtt_sample.load(Relaxed);
+            let has_bw = link.has_bw_sample.load(Acquire);
+            let has_rtt = link.has_rtt_sample.load(Acquire);
             let btlbw_internal = link.btlbw_bps.load(Relaxed).max(MIN_BTLBW_FLOOR_BPS);
             let btlbw_display = if has_bw { btlbw_internal } else { 0 };
-            let saturation_pct = if rx_bps + tx_bps > 0 {
-                (((rx_bps + tx_bps) as f64 / btlbw_internal as f64) * 100.0).clamp(0.0, 100.0) as f32
+            let saturation_pct = if rx_bps.saturating_add(tx_bps) > 0 {
+                (((rx_bps.saturating_add(tx_bps) as f64) / btlbw_internal as f64) * 100.0)
+                    .clamp(0.0, 100.0) as f32
             } else {
                 0.0
             };
 
             out.push(AdapterTelemetry {
-                info: link.info.clone(),
+                info: link.current_info(),
                 enabled: link.enabled.load(Relaxed),
                 is_primary: link.is_primary.load(Relaxed),
                 weight: link.weight.load(Relaxed),
@@ -1016,17 +1098,17 @@ impl Scheduler {
             .map(|g| g.iter().copied().collect())
             .unwrap_or_else(|_| vec![0; HISTORY_LEN]);
 
-        (
-            out,
+        AdapterSnapshotSummary {
+            adapters: out,
             total_rx_bps,
             total_tx_bps,
-            self.total_peak_rx_bps.load(Relaxed),
+            total_peak_rx_bps: self.total_peak_rx_bps.load(Relaxed),
             total_rx_bytes,
             total_tx_bytes,
-            total_conns,
+            total_active_conns: total_conns,
             total_rx_history,
             total_tx_history,
-        )
+        }
     }
 }
 
@@ -1082,7 +1164,8 @@ fn bbr_headroom_cost(link: &LinkState, now: u64) -> f64 {
 
     let effective_load = link.effective_load();
     if effective_load == 0 {
-        let base = 0.01 * bloat_penalty / bw_factor;
+        let non_bulk = link.active_conns.load(Relaxed).min(4) as f64;
+        let base = (0.01 + non_bulk * 0.002) * bloat_penalty / bw_factor;
         // Soft-drained / stalled links must NEVER beat an actively flowing healthy link.
         return if soft_drained { base + 1000.0 } else { base };
     }
@@ -1335,5 +1418,51 @@ mod tests {
 
         let picked = sched.select_candidates(RoutePolicy::BypassPrimary);
         assert_eq!(picked[0].info.friendly_name, "WiFi");
+    }
+
+    #[test]
+    fn conn_guard_bulk_toggle_and_drop_are_balanced() {
+        let a = mock_adapter("Sim1", 10, 10);
+        let pref = AdapterPref::default();
+        let link = Arc::new(LinkState::new(a, &pref));
+
+        let g = Arc::new(ConnGuard::acquire(link.clone()));
+        assert_eq!(link.active_conns.load(Relaxed), 1);
+        assert_eq!(link.active_bulk_conns.load(Relaxed), 0);
+
+        g.unmark_bulk();
+        assert_eq!(link.active_bulk_conns.load(Relaxed), 0);
+
+        g.mark_bulk();
+        g.mark_bulk();
+        assert_eq!(link.active_bulk_conns.load(Relaxed), 1);
+
+        g.unmark_bulk();
+        g.unmark_bulk();
+        assert_eq!(link.active_bulk_conns.load(Relaxed), 0);
+
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let gc = g.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..50 {
+                    if (i + j) % 2 == 0 {
+                        gc.mark_bulk();
+                    } else {
+                        gc.unmark_bulk();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(link.active_bulk_conns.load(Relaxed) <= 1);
+
+        g.mark_bulk();
+        assert_eq!(link.active_bulk_conns.load(Relaxed), 1);
+        drop(g);
+        assert_eq!(link.active_conns.load(Relaxed), 0);
+        assert_eq!(link.active_bulk_conns.load(Relaxed), 0);
     }
 }

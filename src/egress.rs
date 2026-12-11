@@ -14,9 +14,17 @@ use tokio::time::timeout;
 
 pub const COPY_BUF_SIZE: usize = 256 * 1024;
 const INITIAL_COPY_BUF_SIZE: usize = 16 * 1024;
-const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const RESET_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const GEO_DNS_TIMEOUT: Duration = Duration::from_millis(450);
 const GEO_DNS_TTL: Duration = Duration::from_secs(60);
+const EDGE_SCORE_TTL: Duration = Duration::from_secs(300);
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(75);
+const BIDI_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const IDLE_BULK_RELEASE: Duration = Duration::from_secs(12);
+const RETIRED_LINK_IDLE_GRACE: Duration = Duration::from_secs(2);
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct AppByteTracker {
@@ -40,7 +48,7 @@ fn set_unicast_if(raw: std::os::windows::io::RawSocket, if_index: u32) -> io::Re
     let res = unsafe {
         setsockopt(
             raw as _,
-            IPPROTO_IP as i32,
+            IPPROTO_IP,
             IP_UNICAST_IF,
             &value as *const u32 as *const u8,
             std::mem::size_of::<u32>() as i32,
@@ -131,12 +139,17 @@ impl std::fmt::Display for DialTarget {
     }
 }
 
+type DnsCacheMap = HashMap<(u32, String), (Vec<Ipv4Addr>, Instant)>;
+type EdgeScoreMap = HashMap<(u32, Ipv4Addr), (f64, u32, Instant)>;
+type RaceOutcome =
+    Result<(TcpStream, Arc<LinkState>, u64, Ipv4Addr), (Arc<LinkState>, io::Error, Option<Ipv4Addr>)>;
+
 /// Resolves CDN hostnames directly over each adapter's own carrier DNS server so
 /// every 4G SIM/Wi-Fi link hits its own ISP's optimal local CDN edge, and tracks
 /// per-(adapter, CDN IP) EWMA throughput when experimental edge scoring is enabled.
 pub struct PinnedDnsResolver {
-    cache: RwLock<HashMap<(u32, String), (Vec<Ipv4Addr>, Instant)>>,
-    edge_scores: RwLock<HashMap<(u32, Ipv4Addr), (f64, u32)>>,
+    cache: RwLock<DnsCacheMap>,
+    edge_scores: RwLock<EdgeScoreMap>,
     next_txid: AtomicU16,
 }
 
@@ -153,17 +166,30 @@ impl PinnedDnsResolver {
         if if_index == 0 || bps == 0 || !is_public_ipv4(ip) {
             return;
         }
+        let now = Instant::now();
         if let Ok(mut g) = self.edge_scores.write() {
-            if g.len() > 2048 {
-                g.retain(|_, (_, n)| *n > 2);
+            if g.len() >= 2048 {
+                g.retain(|_, (_, _, seen)| now.saturating_duration_since(*seen) < EDGE_SCORE_TTL);
             }
-            let entry = g.entry((if_index, ip)).or_insert((bps as f64, 0));
+            if g.len() >= 2048 {
+                g.retain(|_, (_, n, _)| *n > 2);
+            }
+            if g.len() >= 2048 {
+                // Evict oldest quarter by timestamp so the map never grows unbounded.
+                let mut times: Vec<Instant> = g.values().map(|(_, _, seen)| *seen).collect();
+                times.sort_unstable();
+                if let Some(&cutoff) = times.get(times.len() / 4) {
+                    g.retain(|_, (_, _, seen)| *seen > cutoff);
+                }
+            }
+            let entry = g.entry((if_index, ip)).or_insert((bps as f64, 0, now));
             if entry.1 == 0 {
                 entry.0 = bps as f64;
             } else {
                 entry.0 = entry.0 * 0.65 + (bps as f64) * 0.35;
             }
             entry.1 = entry.1.saturating_add(1).min(1000);
+            entry.2 = now;
         }
     }
 
@@ -171,18 +197,22 @@ impl PinnedDnsResolver {
         if ips.len() <= 1 {
             return ips.first().copied().unwrap_or(Ipv4Addr::UNSPECIFIED);
         }
+        let now = Instant::now();
         if let Ok(g) = self.edge_scores.read() {
-            // Explore any unmeasured edge IP once before locking onto the highest EWMA.
             for &ip in ips {
-                if !g.contains_key(&(if_index, ip)) {
-                    return ip;
+                match g.get(&(if_index, ip)) {
+                    None => return ip,
+                    Some(&(_, _, seen)) if now.saturating_duration_since(seen) >= EDGE_SCORE_TTL => {
+                        return ip;
+                    }
+                    _ => {}
                 }
             }
             let mut best_ip = ips[0];
             let mut best_bps = -1.0f64;
             for &ip in ips {
-                if let Some(&(ewma, _)) = g.get(&(if_index, ip)) {
-                    if ewma > best_bps {
+                if let Some(&(ewma, _, seen)) = g.get(&(if_index, ip)) {
+                    if now.saturating_duration_since(seen) < EDGE_SCORE_TTL && ewma > best_bps {
                         best_bps = ewma;
                         best_ip = ip;
                     }
@@ -191,6 +221,38 @@ impl PinnedDnsResolver {
             return best_ip;
         }
         ips[0]
+    }
+
+    pub fn record_edge_failure(&self, if_index: u32, ip: Ipv4Addr) {
+        if if_index == 0 || !is_public_ipv4(ip) {
+            return;
+        }
+        let now = Instant::now();
+        if let Ok(mut g) = self.edge_scores.write() {
+            if let Some(entry) = g.get_mut(&(if_index, ip)) {
+                if now.saturating_duration_since(entry.2) < EDGE_SCORE_TTL {
+                    entry.0 = (entry.0 * 0.25).max(1.0);
+                    entry.1 = entry.1.saturating_add(1).min(1000);
+                    entry.2 = now;
+                    return;
+                }
+            }
+            if g.len() < 2048 {
+                g.insert((if_index, ip), (1.0, 1, now));
+            }
+        }
+    }
+
+    pub fn clear_adapter(&self, if_index: u32) {
+        if if_index == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.cache.write() {
+            g.retain(|&(idx, _), _| idx != if_index);
+        }
+        if let Ok(mut g) = self.edge_scores.write() {
+            g.retain(|&(idx, _), _| idx != if_index);
+        }
     }
 
     pub async fn resolve_for_adapter(
@@ -251,10 +313,10 @@ impl PinnedDnsResolver {
                     let mut buf = [0u8; 4096];
                     let deadline = Instant::now() + GEO_DNS_TIMEOUT;
                     while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                        let Ok(Ok((n, _))) = timeout(rem, sock.recv_from(&mut buf)).await else {
+                        let Ok(Ok((n, from))) = timeout(rem, sock.recv_from(&mut buf)).await else {
                             break;
                         };
-                        if n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+                        if from != dst || n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
                             continue;
                         }
                         let raw_ips = parse_all_a_responses(&buf[..n], txid);
@@ -305,10 +367,10 @@ impl PinnedDnsResolver {
                 }
                 let deadline = Instant::now() + GEO_DNS_TIMEOUT;
                 while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                    let Ok(Ok((n, _))) = timeout(rem, sock.recv_from(&mut buf)).await else {
+                    let Ok(Ok((n, from))) = timeout(rem, sock.recv_from(&mut buf)).await else {
                         break;
                     };
-                    if n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+                    if from != dst || n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
                         continue;
                     }
                     let raw_ips = parse_all_a_responses(&buf[..n], txid);
@@ -341,8 +403,11 @@ impl PinnedDnsResolver {
         };
 
         if let Ok(mut g) = self.cache.write() {
-            if g.len() > 1024 {
+            if g.len() >= 1024 {
                 g.retain(|_, (_, t)| t.elapsed() < GEO_DNS_TTL);
+            }
+            if g.len() >= 1024 {
+                g.clear();
             }
             g.insert((adapter.if_index, lower), (resolved_ips, Instant::now()));
         }
@@ -443,9 +508,12 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
         if (len & 0xC0) == 0xC0 {
             return (pos + 2 <= pkt.len()).then_some(pos + 2);
         }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
         pos += 1 + (len as usize);
         steps += 1;
-        if steps > 64 || pos > pkt.len() {
+        if steps > 128 || pos > pkt.len() {
             return None;
         }
     }
@@ -503,7 +571,7 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
                 if s_pos + name_len > list_end {
                     break;
                 }
-                if name_type == 0 {
+                if name_type == 0 && name_len > 0 {
                     return String::from_utf8(hs[s_pos..s_pos + name_len].to_vec()).ok();
                 }
                 s_pos += name_len;
@@ -517,16 +585,24 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
 /// Extracts the hostname (without port) from an HTTP request's `Host:` header.
 pub fn extract_http_host(buf: &[u8]) -> Option<String> {
     let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
-    let text = std::str::from_utf8(&buf[..header_end]).ok()?;
-    for line in text.lines().skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("host") {
-                let raw = val.trim();
-                let host = raw.split(':').next()?.trim();
-                if !host.is_empty() {
-                    return Some(host.to_string());
-                }
-            }
+    for line in buf[..header_end].split(|&b| b == b'\n').skip(1) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = line[..colon].trim_ascii();
+        if !name.eq_ignore_ascii_case(b"host") {
+            continue;
+        }
+        let val = std::str::from_utf8(line[colon + 1..].trim_ascii()).ok()?;
+        let host = if val.starts_with('[') {
+            let end_bracket = val.find(']')?;
+            &val[1..end_bracket]
+        } else {
+            val.split(':').next()?.trim()
+        };
+        if !host.is_empty() {
+            return Some(host.to_string());
         }
     }
     None
@@ -608,46 +684,55 @@ async fn dial_single_with_fallback(
     Err(primary_err)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub struct DialParams<'a> {
+    pub race_delay: Duration,
+    pub connect_timeout: Duration,
+    pub sni_host: Option<&'a str>,
+    pub dns: Option<&'a Arc<PinnedDnsResolver>>,
+    pub parallel_dns_race: bool,
+    pub cdn_edge_scoring: bool,
+    pub pre_reserved: Option<&'a Arc<LinkState>>,
+}
+
+impl<'a> DialParams<'a> {
+    pub fn new(race_delay: Duration, connect_timeout: Duration) -> Self {
+        Self {
+            race_delay,
+            connect_timeout,
+            sni_host: None,
+            dns: None,
+            parallel_dns_race: false,
+            cdn_edge_scoring: false,
+            pre_reserved: None,
+        }
+    }
+}
+
 pub async fn dial_tcp_with_racing(
     target: &DialTarget,
     candidates: Vec<Arc<LinkState>>,
     scheduler: &Arc<Scheduler>,
-    race_delay: Duration,
-    connect_timeout: Duration,
-    sni_host: Option<&str>,
-    dns: Option<&Arc<PinnedDnsResolver>>,
-    parallel_dns_race: bool,
-    cdn_edge_scoring: bool,
+    params: DialParams<'_>,
 ) -> io::Result<(TcpStream, Arc<LinkState>)> {
-    dial_tcp_with_racing_reserved(
-        target,
-        candidates,
-        scheduler,
+    dial_tcp_with_racing_reserved(target, candidates, scheduler, params).await
+}
+
+pub async fn dial_tcp_with_racing_reserved(
+    target: &DialTarget,
+    candidates: Vec<Arc<LinkState>>,
+    scheduler: &Arc<Scheduler>,
+    params: DialParams<'_>,
+) -> io::Result<(TcpStream, Arc<LinkState>)> {
+    let DialParams {
         race_delay,
         connect_timeout,
         sni_host,
         dns,
         parallel_dns_race,
         cdn_edge_scoring,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn dial_tcp_with_racing_reserved(
-    target: &DialTarget,
-    candidates: Vec<Arc<LinkState>>,
-    scheduler: &Arc<Scheduler>,
-    race_delay: Duration,
-    connect_timeout: Duration,
-    sni_host: Option<&str>,
-    dns: Option<&Arc<PinnedDnsResolver>>,
-    parallel_dns_race: bool,
-    cdn_edge_scoring: bool,
-    pre_reserved: Option<&Arc<LinkState>>,
-) -> io::Result<(TcpStream, Arc<LinkState>)> {
+        pre_reserved,
+    } = params;
     if candidates.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NetworkUnreachable,
@@ -737,7 +822,7 @@ pub async fn dial_tcp_with_racing_reserved(
         .autopilot()
         .prioritize_for_destination(candidates, dst_ipv4);
 
-    let reserved_ptr = pre_reserved.or_else(|| candidates.first());
+    let reserved_ptr = pre_reserved.or_else(|| _entry_guard.as_ref().map(|g| g.link()));
 
     if candidates.len() == 1 {
         let link = candidates[0].clone();
@@ -771,6 +856,11 @@ pub async fn dial_tcp_with_racing_reserved(
                 return Ok((stream, link));
             }
             Err(e) => {
+                if cdn_edge_scoring {
+                    if let Some(resolver) = dns {
+                        resolver.record_edge_failure(link.info.if_index, eff_dst_ip);
+                    }
+                }
                 scheduler
                     .autopilot()
                     .record_dial_failure(&link, eff_dst_ip, false, false);
@@ -779,9 +869,7 @@ pub async fn dial_tcp_with_racing_reserved(
         }
     }
 
-    let mut set: JoinSet<
-        Result<(TcpStream, Arc<LinkState>, u64, Ipv4Addr), (Arc<LinkState>, io::Error)>,
-    > = JoinSet::new();
+    let mut set: JoinSet<RaceOutcome> = JoinSet::new();
     let mut next_idx = 0usize;
     let mut last_err: Option<io::Error> = None;
     let mut failed_links: Vec<Arc<LinkState>> = Vec::new();
@@ -811,7 +899,7 @@ pub async fn dial_tcp_with_racing_reserved(
                 (None, Some(fb)) => fb,
                 (None, None) => match resolve_ipv4_target(&t_clone).await {
                     Ok(a) => a,
-                    Err(e) => return Err((link, e)),
+                    Err(e) => return Err((link, e, None)),
                 },
             };
             let eff_ip = match dial_addr {
@@ -823,7 +911,7 @@ pub async fn dial_tcp_with_racing_reserved(
                 .await
             {
                 Ok((stream, rtt_ms)) => Ok((stream, link, rtt_ms, eff_ip)),
-                Err(e) => Err((link, e)),
+                Err(e) => Err((link, e, cdn_edge_scoring.then_some(eff_ip))),
             }
         });
     };
@@ -853,7 +941,10 @@ pub async fn dial_tcp_with_racing_reserved(
                             set.abort_all();
                             return Ok((stream, link));
                         }
-                        Some(Ok(Err((link, err)))) => {
+                        Some(Ok(Err((link, err, failed_ip)))) => {
+                            if let (Some(resolver), Some(ip)) = (dns, failed_ip) {
+                                resolver.record_edge_failure(link.info.if_index, ip);
+                            }
                             failed_links.push(link);
                             last_err = Some(err);
                             if next_idx < candidates.len() {
@@ -885,7 +976,10 @@ pub async fn dial_tcp_with_racing_reserved(
                     set.abort_all();
                     return Ok((stream, link));
                 }
-                Some(Ok(Err((link, err)))) => {
+                Some(Ok(Err((link, err, failed_ip)))) => {
+                    if let (Some(resolver), Some(ip)) = (dns, failed_ip) {
+                        resolver.record_edge_failure(link.info.if_index, ip);
+                    }
                     failed_links.push(link);
                     last_err = Some(err);
                 }
@@ -912,13 +1006,53 @@ pub async fn dial_tcp_with_racing_reserved(
     }))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CopyTimeouts {
+    pub write_stall: Duration,
+    pub first_byte_timeout: Duration,
+    pub bidi_idle_timeout: Duration,
+    pub idle_bulk_release: Duration,
+    pub retired_link_grace: Duration,
+    pub watchdog_interval: Duration,
+}
+
+impl Default for CopyTimeouts {
+    fn default() -> Self {
+        Self {
+            write_stall: WRITE_STALL_TIMEOUT,
+            first_byte_timeout: FIRST_BYTE_TIMEOUT,
+            bidi_idle_timeout: BIDI_IDLE_TIMEOUT,
+            idle_bulk_release: IDLE_BULK_RELEASE,
+            retired_link_grace: RETIRED_LINK_IDLE_GRACE,
+            watchdog_interval: WATCHDOG_INTERVAL,
+        }
+    }
+}
+
+pub struct CopyContext {
+    pub link: Arc<LinkState>,
+    pub dial_guard: Option<DialGuard>,
+    pub app_tracker: Option<AppByteTracker>,
+    pub edge_feedback: Option<(Arc<PinnedDnsResolver>, Ipv4Addr)>,
+    pub timeouts: CopyTimeouts,
+}
+
+impl CopyContext {
+    pub fn new(link: Arc<LinkState>) -> Self {
+        Self {
+            link,
+            dial_guard: None,
+            app_tracker: None,
+            edge_feedback: None,
+            timeouts: CopyTimeouts::default(),
+        }
+    }
+}
+
 pub async fn copy_bidirectional_counted<L, R>(
     local: L,
     remote: R,
-    link: Arc<LinkState>,
-    dial_guard: Option<DialGuard>,
-    app_tracker: Option<AppByteTracker>,
-    edge_feedback: Option<(Arc<PinnedDnsResolver>, Ipv4Addr)>,
+    ctx: CopyContext,
 ) -> io::Result<(u64, u64)>
 where
     L: AsyncRead + AsyncWrite + Unpin,
@@ -926,21 +1060,17 @@ where
 {
     let (lr, lw) = tokio::io::split(local);
     let (rr, rw) = tokio::io::split(remote);
-    copy_split_counted(lr, lw, rr, rw, link, dial_guard, app_tracker, edge_feedback).await
+    copy_split_counted(lr, lw, rr, rw, ctx).await
 }
 
 /// Lock-free bidirectional copy over independently split read/write halves
 /// (avoids `tokio::io::BiLock` mutex contention on hot TUN and TCP streams).
-#[allow(clippy::too_many_arguments)]
 pub async fn copy_split_counted<LR, LW, RR, RW>(
     mut lr: LR,
     mut lw: LW,
     mut rr: RR,
     mut rw: RW,
-    link: Arc<LinkState>,
-    dial_guard: Option<DialGuard>,
-    app_tracker: Option<AppByteTracker>,
-    edge_feedback: Option<(Arc<PinnedDnsResolver>, Ipv4Addr)>,
+    ctx: CopyContext,
 ) -> io::Result<(u64, u64)>
 where
     LR: AsyncRead + Unpin,
@@ -948,6 +1078,13 @@ where
     RR: AsyncRead + Unpin,
     RW: AsyncWrite + Unpin,
 {
+    let CopyContext {
+        link,
+        dial_guard,
+        app_tracker,
+        edge_feedback,
+        timeouts,
+    } = ctx;
     let guard = Arc::new(ConnGuard::acquire(link.clone()));
     drop(dial_guard);
 
@@ -955,21 +1092,38 @@ where
     let total_moved = Arc::new(AtomicU64::new(0));
     let tx_total = Arc::new(AtomicU64::new(0));
     let rx_total = Arc::new(AtomicU64::new(0));
+    let last_activity_ms = Arc::new(AtomicU64::new(crate::scheduler::now_ms()));
+    let tx_half_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rx_half_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let tx_link = link.clone();
     let tx_guard = guard.clone();
     let tx_moved = total_moved.clone();
     let tx_tracker = app_tracker.clone();
     let tx_bytes_out = tx_total.clone();
+    let tx_activity = last_activity_ms.clone();
+    let tx_hc = rx_half_closed.clone();
+    let write_stall = timeouts.write_stall;
     let up_fut = async move {
         let mut buf = vec![0u8; INITIAL_COPY_BUF_SIZE];
         loop {
-            let n = lr.read(&mut buf).await?;
+            let n = if tx_hc.load(Relaxed) {
+                match timeout(HALF_CLOSE_IDLE_TIMEOUT, lr.read(&mut buf)).await {
+                    Ok(res) => res?,
+                    Err(_) => break,
+                }
+            } else {
+                lr.read(&mut buf).await?
+            };
             if n == 0 {
                 let _ = rw.shutdown().await;
                 break;
             }
-            rw.write_all(&buf[..n]).await?;
+            match timeout(write_stall, rw.write_all(&buf[..n])).await {
+                Ok(res) => res?,
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "TCP write stalled")),
+            }
+            tx_activity.store(crate::scheduler::now_ms(), Relaxed);
             let n64 = n as u64;
             tx_bytes_out.fetch_add(n64, Relaxed);
             tx_link.add_tx_bytes(n64);
@@ -992,15 +1146,28 @@ where
     let rx_moved = total_moved;
     let rx_tracker = app_tracker;
     let rx_bytes_out = rx_total.clone();
+    let rx_activity = last_activity_ms.clone();
+    let rx_hc = tx_half_closed.clone();
     let down_fut = async move {
         let mut buf = vec![0u8; INITIAL_COPY_BUF_SIZE];
         loop {
-            let n = rr.read(&mut buf).await?;
+            let n = if rx_hc.load(Relaxed) {
+                match timeout(HALF_CLOSE_IDLE_TIMEOUT, rr.read(&mut buf)).await {
+                    Ok(res) => res?,
+                    Err(_) => break,
+                }
+            } else {
+                rr.read(&mut buf).await?
+            };
             if n == 0 {
                 let _ = lw.shutdown().await;
                 break;
             }
-            lw.write_all(&buf[..n]).await?;
+            match timeout(write_stall, lw.write_all(&buf[..n])).await {
+                Ok(res) => res?,
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "TCP write stalled")),
+            }
+            rx_activity.store(crate::scheduler::now_ms(), Relaxed);
             let n64 = n as u64;
             rx_bytes_out.fetch_add(n64, Relaxed);
             rx_link.add_rx_bytes(n64);
@@ -1018,35 +1185,81 @@ where
         Ok::<(), io::Error>(())
     };
 
+    let wd_link = link.clone();
+    let wd_guard = guard.clone();
+    let wd_tx = tx_total.clone();
+    let wd_rx = rx_total.clone();
+    let wd_activity = last_activity_ms;
+    let watchdog_fut = async move {
+        loop {
+            tokio::time::sleep(timeouts.watchdog_interval).await;
+            let idle = Duration::from_millis(
+                crate::scheduler::now_ms().saturating_sub(wd_activity.load(Relaxed)),
+            );
+            if wd_link.soft_drain_until_ms.load(Relaxed) == u64::MAX
+                && idle >= timeouts.retired_link_grace
+            {
+                return io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "adapter IP changed or removed",
+                );
+            }
+            if wd_tx.load(Relaxed) > 0
+                && wd_rx.load(Relaxed) == 0
+                && idle >= timeouts.first_byte_timeout
+            {
+                return io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TCP response stalled (no bytes received)",
+                );
+            }
+            if idle >= timeouts.bidi_idle_timeout {
+                return io::Error::new(io::ErrorKind::TimedOut, "TCP stream idle timeout");
+            }
+            if idle >= timeouts.idle_bulk_release {
+                wd_guard.unmark_bulk();
+            }
+        }
+    };
+
     // Propagate errors immediately across directions so a 4G CGNAT drop / server RST never
-    // leaves the peer direction parked forever at 0 B/s. On clean EOF, allow bounded half-close drain.
+    // leaves the peer direction parked forever at 0 B/s. On clean EOF, use per-read idle drain;
+    // on ConnectionReset, give opposite direction 250ms to flush kernel-buffered bytes.
     tokio::pin!(up_fut);
     tokio::pin!(down_fut);
+    tokio::pin!(watchdog_fut);
     let io_res: io::Result<()> = tokio::select! {
         res = &mut up_fut => {
+            tx_half_closed.store(true, Relaxed);
             match res {
-                Ok(()) => match timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut down_fut).await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Ok(()),
+                Ok(()) => match (&mut down_fut).await {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+                    Err(e) => Err(e),
                 },
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    let _ = timeout(RESET_DRAIN_TIMEOUT, &mut down_fut).await;
+                    Ok(())
+                }
                 Err(e) => Err(e),
             }
         }
         res = &mut down_fut => {
+            rx_half_closed.store(true, Relaxed);
             match res {
-                Ok(()) => match timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut up_fut).await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Ok(()),
+                Ok(()) => match (&mut up_fut).await {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+                    Err(e) => Err(e),
                 },
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    let _ = timeout(RESET_DRAIN_TIMEOUT, &mut up_fut).await;
+                    Ok(())
+                }
                 Err(e) => Err(e),
             }
         }
+        wd_err = &mut watchdog_fut => Err(wd_err),
     };
 
     let tx = tx_total.load(Relaxed);
@@ -1059,7 +1272,11 @@ where
     // scoring so TCP slow-start / 4G RRC ramp-up never poisons learned link speeds.
     let steady_sample =
         (sum >= 512 * 1024 || secs >= 1.5) && !link.ramping_up.load(Relaxed);
-    if steady_sample && sum >= 64 * 1024 && secs >= 0.15 {
+    if result.is_err() {
+        if let Some((ref resolver, edge_ip)) = edge_feedback {
+            resolver.record_edge_failure(link.info.if_index, edge_ip);
+        }
+    } else if steady_sample && sum >= 64 * 1024 && secs >= 0.15 {
         let achieved_bps = (sum as f64 / secs) as u64;
         link.record_bandit_reward(achieved_bps, 1.0);
         if let Some((ref resolver, edge_ip)) = edge_feedback {
@@ -1127,8 +1344,11 @@ pub async fn probe_adapter_conga(adapter: &AdapterInfo, timeout_dur: Duration) -
                 let start = Instant::now();
                 if sock.send_to(&query, dst).await.is_ok() {
                     let mut buf = [0u8; 512];
-                    if let Ok(Ok((n, _))) = timeout(wait, sock.recv_from(&mut buf)).await {
-                        if n >= 12 {
+                    if let Ok(Ok((n, from))) = timeout(wait, sock.recv_from(&mut buf)).await {
+                        if from == dst
+                            && n >= 12
+                            && u16::from_be_bytes([buf[0], buf[1]]) == 0xC06A
+                        {
                             return Some(start.elapsed().as_millis().max(1) as u64);
                         }
                     }
@@ -1161,8 +1381,9 @@ pub async fn probe_adapter_conga(adapter: &AdapterInfo, timeout_dur: Duration) -
         let start = Instant::now();
         match timeout(wait, sock.connect(dst)).await {
             Ok(Ok(_)) => return Some(start.elapsed().as_millis().max(1) as u64),
-            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                // Even a TCP RST proves round-trip reachability through the cellular tower.
+            Ok(Err(e)) if dst.port() != 443 && e.kind() == io::ErrorKind::ConnectionRefused => {
+                // Carrier DNS :53 returning TCP RST proves reachability past the cellular tower;
+                // do not accept :443 ConnectionRefused since captive portals/firewalls RST :443 locally.
                 return Some(start.elapsed().as_millis().max(1) as u64);
             }
             _ => continue,
@@ -1175,6 +1396,9 @@ pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
     let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    let is_ietf_proto = o[0] == 192 && o[1] == 0 && o[2] == 0;
+    let is_reserved_high = o[0] >= 240;
+    let is_this_network = o[0] == 0;
     !ip.is_private()
         && !ip.is_loopback()
         && !ip.is_link_local()
@@ -1184,16 +1408,24 @@ pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_documentation()
         && !is_cgnat
         && !is_benchmark
+        && !is_ietf_proto
+        && !is_reserved_high
+        && !is_this_network
 }
 
 pub fn is_routable_ipv4(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let in_tun_subnet = o[0] == 198 && o[1] == 18 && o[2] == 0 && o[3] <= 3;
             !v4.is_loopback()
                 && !v4.is_link_local()
                 && !v4.is_multicast()
                 && !v4.is_broadcast()
                 && !v4.is_unspecified()
+                && o[0] != 0
+                && o[0] < 240
+                && !in_tun_subnet
                 && v4 != crate::adapter::QATI_TUN_ADDR
         }
         IpAddr::V6(_) => false,
@@ -1415,19 +1647,12 @@ mod tests {
         let dns = PinnedDnsResolver::new();
         let candidates = sched.select_candidates(RoutePolicy::Combine);
         // Even with sni_host provided, DialTarget::Addr must connect directly when experimental DNS flags are false.
-        let (stream, _link) = dial_tcp_with_racing(
-            &DialTarget::Addr(dst),
-            candidates,
-            &sched,
-            Duration::from_millis(150),
-            Duration::from_secs(2),
-            Some("store.steampowered.com"),
-            Some(&dns),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
+        let mut params = DialParams::new(Duration::from_millis(150), Duration::from_secs(2));
+        params.sni_host = Some("store.steampowered.com");
+        params.dns = Some(&dns);
+        let (stream, _link) = dial_tcp_with_racing(&DialTarget::Addr(dst), candidates, &sched, params)
+            .await
+            .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), dst);
     }
 
@@ -1489,5 +1714,208 @@ mod tests {
                 println!("Live host adapter '{}' probe result: {probe:?}", first.friendly_name);
             });
         }
+    }
+
+    fn mock_link_for_copy_test(if_index: u32) -> Arc<LinkState> {
+        use crate::adapter::AdapterKind;
+        use crate::config::AdapterPref;
+        let info = AdapterInfo {
+            luid: u64::from(if_index.max(1)),
+            if_index,
+            friendly_name: "SimTest".into(),
+            description: "SimTest".into(),
+            ipv4: Ipv4Addr::LOCALHOST,
+            gateway: None,
+            dns_servers: Vec::new(),
+            link_speed_mbps: 100,
+            metric: 10,
+            kind: AdapterKind::Cellular,
+        };
+        Arc::new(LinkState::new(info, &AdapterPref::default()))
+    }
+
+    #[tokio::test]
+    async fn copy_split_aborts_on_write_stall() {
+        use tokio::io::AsyncWriteExt;
+
+        let link = mock_link_for_copy_test(0);
+        let (mut l_peer, l_side) = tokio::io::duplex(256 * 1024);
+        // Tiny remote buffer and never read from `r_peer` so `rw.write_all` fills and blocks.
+        let (_r_peer, r_side) = tokio::io::duplex(64);
+        let (lr, lw) = tokio::io::split(l_side);
+        let (rr, rw) = tokio::io::split(r_side);
+
+        let mut ctx = CopyContext::new(link.clone());
+        ctx.timeouts.write_stall = Duration::from_millis(50);
+
+        let writer = tokio::spawn(async move {
+            let chunk = vec![0xAB; 4096];
+            for _ in 0..8 {
+                if l_peer.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let res = timeout(
+            Duration::from_secs(2),
+            copy_split_counted(lr, lw, rr, rw, ctx),
+        )
+        .await
+        .expect("must not hang");
+        writer.abort();
+        let err = res.expect_err("stalled write must abort copy");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(link.active_conns.load(Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn copy_split_aborts_on_zero_response_blackhole() {
+        use tokio::io::AsyncWriteExt;
+
+        let link = mock_link_for_copy_test(0);
+        let (mut l_peer, l_side) = tokio::io::duplex(4096);
+        let (_r_peer, r_side) = tokio::io::duplex(4096);
+        let (lr, lw) = tokio::io::split(l_side);
+        let (rr, rw) = tokio::io::split(r_side);
+
+        let mut ctx = CopyContext::new(link.clone());
+        ctx.timeouts.first_byte_timeout = Duration::from_millis(60);
+        ctx.timeouts.watchdog_interval = Duration::from_millis(15);
+
+        l_peer.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let res = timeout(
+            Duration::from_secs(2),
+            copy_split_counted(lr, lw, rr, rw, ctx),
+        )
+        .await
+        .expect("must not hang");
+        let err = res.expect_err("blackholed zero-response stream must abort");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(link.active_conns.load(Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn copy_split_aborts_when_adapter_retired() {
+        let link = mock_link_for_copy_test(0);
+        let (_l_peer, l_side) = tokio::io::duplex(4096);
+        let (_r_peer, r_side) = tokio::io::duplex(4096);
+        let (lr, lw) = tokio::io::split(l_side);
+        let (rr, rw) = tokio::io::split(r_side);
+
+        let mut ctx = CopyContext::new(link.clone());
+        ctx.timeouts.retired_link_grace = Duration::from_millis(40);
+        ctx.timeouts.watchdog_interval = Duration::from_millis(15);
+
+        link.soft_drain_until_ms.store(u64::MAX, Relaxed);
+        let res = timeout(
+            Duration::from_secs(2),
+            copy_split_counted(lr, lw, rr, rw, ctx),
+        )
+        .await
+        .expect("must not hang");
+        let err = res.expect_err("retired adapter flow must close cleanly");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test]
+    async fn copy_split_releases_and_reacquires_idle_bulk_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let link = mock_link_for_copy_test(0);
+        let (mut l_peer, l_side) = tokio::io::duplex(256 * 1024);
+        let (mut r_peer, r_side) = tokio::io::duplex(256 * 1024);
+        let (lr, lw) = tokio::io::split(l_side);
+        let (rr, rw) = tokio::io::split(r_side);
+
+        let mut ctx = CopyContext::new(link.clone());
+        ctx.timeouts.idle_bulk_release = Duration::from_millis(60);
+        ctx.timeouts.watchdog_interval = Duration::from_millis(15);
+        ctx.timeouts.first_byte_timeout = Duration::from_secs(10);
+        ctx.timeouts.bidi_idle_timeout = Duration::from_secs(10);
+
+        let copy_handle = tokio::spawn(copy_split_counted(lr, lw, rr, rw, ctx));
+
+        let drain_r = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = r_peer.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        // Push >= 64 KB -> promotes to bulk.
+        let payload = vec![0x5Au8; 70 * 1024];
+        l_peer.write_all(&payload).await.unwrap();
+        let start = Instant::now();
+        while link.active_bulk_conns.load(Relaxed) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(1), "bulk never promoted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Wait idle -> watchdog demotes bulk back to 0.
+        let start_idle = Instant::now();
+        while link.active_bulk_conns.load(Relaxed) > 0 {
+            assert!(
+                start_idle.elapsed() < Duration::from_secs(1),
+                "idle bulk never released"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Resume traffic -> re-acquires bulk.
+        l_peer.write_all(&payload[..16 * 1024]).await.unwrap();
+        let start_re = Instant::now();
+        while link.active_bulk_conns.load(Relaxed) == 0 {
+            assert!(
+                start_re.elapsed() < Duration::from_secs(1),
+                "bulk never reacquired on resumed traffic"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        drop(l_peer);
+        let _ = copy_handle.await;
+        drain_r.abort();
+        assert_eq!(link.active_conns.load(Relaxed), 0);
+        assert_eq!(link.active_bulk_conns.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn pinned_dns_edge_failure_demotes_edge_and_clear_adapter_purges() {
+        let resolver = PinnedDnsResolver::new();
+        let ip_a = Ipv4Addr::new(104, 16, 1, 10);
+        let ip_b = Ipv4Addr::new(104, 16, 1, 20);
+
+        resolver.record_edge_throughput(10, ip_a, 8_000_000);
+        resolver.record_edge_throughput(10, ip_b, 3_000_000);
+        assert_eq!(resolver.pick_best_edge(10, &[ip_a, ip_b]), ip_a);
+
+        // Two failures demote ip_a (8M -> 2M -> 500K) well below ip_b (3M).
+        resolver.record_edge_failure(10, ip_a);
+        resolver.record_edge_failure(10, ip_a);
+        assert_eq!(resolver.pick_best_edge(10, &[ip_a, ip_b]), ip_b);
+
+        resolver.clear_adapter(10);
+        // After clear_adapter, entries are gone so exploration picks the first candidate again.
+        assert_eq!(resolver.pick_best_edge(10, &[ip_a, ip_b]), ip_a);
+    }
+
+    #[test]
+    fn pinned_dns_expired_edge_score_is_reexplored() {
+        let resolver = PinnedDnsResolver::new();
+        let ip_a = Ipv4Addr::new(104, 16, 1, 10);
+        let ip_b = Ipv4Addr::new(104, 16, 1, 20);
+
+        resolver.record_edge_throughput(10, ip_b, 8_000_000);
+        {
+            let mut g = resolver.edge_scores.write().unwrap();
+            let old = Instant::now() - Duration::from_secs(360);
+            g.insert((10, ip_a), (100.0, 2, old));
+        }
+        // ip_a's score is older than EDGE_SCORE_TTL (300s), so it should be re-explored first.
+        assert_eq!(resolver.pick_best_edge(10, &[ip_a, ip_b]), ip_a);
     }
 }

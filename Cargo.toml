@@ -1,6 +1,6 @@
 [package]
 name = "qati"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 build = "build.rs"
 description = "Combine multiple internet connections on Windows (USB phones, Wi-Fi, Ethernet) into faster downloads, plus an embeddable Rust multi-WAN engine."
@@ -10,6 +10,16 @@ repository = "https://github.com/P34SANT/Qati"
 readme = "README.md"
 keywords = ["multi-wan", "load-balancer", "socks5", "vpn", "download-accelerator"]
 categories = ["network-programming", "command-line-utilities", "gui"]
+
+[workspace]
+members = [".", "vendor/ipstack"]
+resolver = "2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [features]
 default = ["gui"]
@@ -22,13 +32,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "qati"
 path = "src/main.rs"
-required-features = ["gui"]
+test = false
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 socket2 = "0.6"
 tun = { version = "0.8", features = ["async"] }
-ipstack = { path = "vendor/ipstack" }
+ipstack = { path = "vendor/ipstack", version = "1.0.2" }
 iced = { version = "0.14", features = ["tokio", "canvas"], optional = true }
 tray-icon = { version = "0.28", optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -40,6 +50,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_UI_Shell", "Win32_Networking_WinInet", "Win32_System_Registry"] }
+
+[dev-dependencies]
+proptest = "1"
 
 [profile.release]
 opt-level = 3

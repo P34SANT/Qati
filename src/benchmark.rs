@@ -6,7 +6,7 @@
 use crate::adapter::{discover_adapters, AdapterInfo, AdapterKind};
 use crate::config::{AdapterPref, QatiConfig, SchedulerMode};
 use crate::egress::{create_pinned_tcp_socket, PinnedDnsResolver};
-use crate::proxy::ProxyServer;
+use crate::proxy::{ProxyCtx, ProxyServer};
 use crate::scheduler::Scheduler;
 use crate::telemetry::TelemetryHub;
 use std::collections::HashMap;
@@ -45,27 +45,52 @@ pub fn parse_http_url(url: &str) -> io::Result<HttpUrlParts> {
                 "benchmark URL must start with http:// (plain HTTP Range-capable endpoint)",
             )
         })?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
+        Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
+        None => (rest, "/".to_string()),
     };
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            (h.to_string(), port)
+    let authority = authority.trim();
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner.find(']').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "unclosed IPv6 host")
+        })?;
+        let h = &inner[..end];
+        let tail = &inner[end + 1..];
+        let p = if tail.is_empty() {
+            80
+        } else if let Some(ps) = tail.strip_prefix(':') {
+            let parsed = ps.parse::<u16>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid benchmark port")
+            })?;
+            if parsed == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "benchmark port 0"));
+            }
+            parsed
         } else {
-            (authority.to_string(), 80)
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid benchmark authority"));
+        };
+        (h.to_string(), p)
+    } else if authority.matches(':').count() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unbracketed IPv6 benchmark host",
+        ));
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let parsed = p.parse::<u16>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid benchmark port")
+        })?;
+        if parsed == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "benchmark port 0"));
         }
+        (h.to_string(), parsed)
     } else {
         (authority.to_string(), 80)
     };
     if host.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty benchmark host"));
     }
-    Ok(HttpUrlParts {
-        host,
-        port,
-        path: path.to_string(),
-    })
+    Ok(HttpUrlParts { host, port, path })
 }
 
 async fn run_monitored_download<F, Fut>(
@@ -214,9 +239,14 @@ async fn read_http_range_stream(
     counter: Arc<AtomicU64>,
 ) -> io::Result<u64> {
     let expected = end - start + 1;
+    let host_hdr = if url.port == 80 {
+        url.host.clone()
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nRange: bytes={start}-{end}\r\nConnection: close\r\n\r\n",
-        url.path, url.host, url.port
+        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nRange: bytes={start}-{end}\r\nConnection: close\r\n\r\n",
+        url.path
     );
     stream.write_all(req.as_bytes()).await?;
 
@@ -385,6 +415,12 @@ async fn run_ab_benchmark_suite(
     total_bytes: u64,
     streams: usize,
 ) -> io::Result<()> {
+    if adapters.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no adapters provided for benchmark",
+        ));
+    }
     println!("============================================================");
     println!(
         " QATI A/B BENCHMARK  |  target=http://{}:{}{}  |  {:.1} MB x {streams} streams",
@@ -433,7 +469,7 @@ async fn run_ab_benchmark_suite(
         let sched = Scheduler::new(SchedulerMode::BbrHeadroom);
         let mut prefs = HashMap::new();
         prefs.insert(best.friendly_name.clone(), AdapterPref::default());
-        sched.sync_adapters(&[best.clone()], &prefs);
+        sched.sync_adapters(std::slice::from_ref(&best), &prefs);
 
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
         let proxy_addr = listener.local_addr()?;
@@ -443,17 +479,15 @@ async fn run_ab_benchmark_suite(
         let tel = TelemetryHub::new();
         let s_c = sched.clone();
         tokio::spawn(async move {
-            let _ = ProxyServer::serve_listener(
-                listener,
-                cfg,
-                s_c,
+            let ctx = ProxyCtx {
+                config_state: cfg,
+                scheduler: s_c,
                 dns,
-                tel,
-                Duration::from_millis(150),
-                Duration::from_secs(5),
-                &mut rx,
-            )
-            .await;
+                telemetry: tel,
+                race_delay: Duration::from_millis(150),
+                connect_timeout: Duration::from_secs(5),
+            };
+            let _ = ProxyServer::serve_listener(listener, ctx, &mut rx).await;
         });
 
         let tick_sched_b = sched.clone();
@@ -504,17 +538,15 @@ async fn run_ab_benchmark_suite(
         let tel = TelemetryHub::new();
         let s_c = sched.clone();
         tokio::spawn(async move {
-            let _ = ProxyServer::serve_listener(
-                listener,
-                cfg,
-                s_c,
+            let ctx = ProxyCtx {
+                config_state: cfg,
+                scheduler: s_c,
                 dns,
-                tel,
-                Duration::from_millis(150),
-                Duration::from_secs(5),
-                &mut rx,
-            )
-            .await;
+                telemetry: tel,
+                race_delay: Duration::from_millis(150),
+                connect_timeout: Duration::from_secs(5),
+            };
+            let _ = ProxyServer::serve_listener(listener, ctx, &mut rx).await;
         });
 
         let tick_sched = sched.clone();

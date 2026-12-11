@@ -1,6 +1,6 @@
 use crate::adapter::AdapterInfo;
 use crate::config::{ExperimentalConfig, OutputMode, QatiConfig, SchedulerMode};
-use crate::egress::{dial_tcp_with_racing_reserved, DialTarget, PinnedDnsResolver};
+use crate::egress::{dial_tcp_with_racing_reserved, DialParams, DialTarget, PinnedDnsResolver};
 use crate::engine::{EngineCommand, EngineHandle};
 use crate::process::RoutePolicy;
 use crate::scheduler::{now_ms, ConnGuard, DialGuard, LinkState, Scheduler};
@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 pub struct QatiEngineBuilder {
     config: QatiConfig,
     persist: bool,
+    ephemeral_port: bool,
 }
 
 impl Default for QatiEngineBuilder {
@@ -37,6 +38,7 @@ impl QatiEngineBuilder {
         Self {
             config: QatiConfig::default(),
             persist: false,
+            ephemeral_port: false,
         }
     }
 
@@ -53,6 +55,7 @@ impl QatiEngineBuilder {
     /// Sets the local SOCKS5/HTTP proxy port. Passing `0` lets the OS pick an ephemeral free port
     /// (retrievable via [`QatiEngine::start_ready`] or [`QatiEngine::proxy_addr`]).
     pub fn proxy_port(mut self, port: u16) -> Self {
+        self.ephemeral_port = port == 0;
         self.config.proxy_port = port;
         self
     }
@@ -101,7 +104,11 @@ impl QatiEngineBuilder {
         self
     }
 
-    pub fn build(self) -> QatiEngine {
+    pub fn build(mut self) -> QatiEngine {
+        self.config.sanitize();
+        if self.ephemeral_port {
+            self.config.proxy_port = 0;
+        }
         QatiEngine {
             handle: EngineHandle::spawn_with_config(self.config, self.persist),
         }
@@ -318,45 +325,81 @@ impl QatiEngine {
         let dns = self.handle.dns();
         let telemetry = self.handle.telemetry();
 
-        let mut candidates = scheduler.select_candidates(RoutePolicy::Combine);
-        if let Some(pin) = pin_adapter_name {
-            candidates.retain(|l| l.info.friendly_name.eq_ignore_ascii_case(pin));
-            if candidates.is_empty() {
+        let candidates = if let Some(pin) = pin_adapter_name {
+            let now = now_ms();
+            let matched: Vec<_> = scheduler
+                .all_links()
+                .into_iter()
+                .filter(|l| l.info.friendly_name.eq_ignore_ascii_case(pin))
+                .collect();
+            if matched.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("adapter '{pin}' not found or disabled"),
+                    format!("adapter '{pin}' not found"),
                 ));
             }
-        } else if !exclude_if_indices.is_empty() && candidates.len() > 1 {
-            let filtered: Vec<Arc<LinkState>> = candidates
+            let healthy: Vec<_> = matched
                 .iter()
-                .filter(|l| !exclude_if_indices.contains(&l.info.if_index))
+                .filter(|l| {
+                    l.enabled.load(Relaxed) && !l.is_cap_reached() && !l.is_in_cooldown(now)
+                })
                 .cloned()
                 .collect();
-            if !filtered.is_empty() {
-                candidates = filtered;
+            if healthy.is_empty() {
+                let reason = if matched.iter().all(|l| !l.enabled.load(Relaxed)) {
+                    "disabled"
+                } else if matched.iter().all(|l| l.is_cap_reached()) {
+                    "data cap reached"
+                } else {
+                    "in temporary cooldown"
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("adapter '{pin}' is unavailable ({reason})"),
+                ));
             }
+            healthy
+        } else {
+            let mut cands = scheduler.select_candidates(RoutePolicy::Combine);
+            if !exclude_if_indices.is_empty() && cands.len() > 1 {
+                let filtered: Vec<Arc<LinkState>> = cands
+                    .iter()
+                    .filter(|l| !exclude_if_indices.contains(&l.info.if_index))
+                    .cloned()
+                    .collect();
+                if !filtered.is_empty() {
+                    cands = filtered;
+                }
+            }
+            cands
+        };
+
+        if candidates.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no healthy adapters available",
+            ));
         }
 
         let dial_guard = candidates.first().cloned().map(DialGuard::acquire);
         let reserved_ptr = dial_guard.as_ref().map(|g| g.link().clone());
 
         let target_label = target.to_string();
-        let dial_res = dial_tcp_with_racing_reserved(
-            &target,
-            candidates,
-            &scheduler,
-            race_delay,
-            connect_timeout,
-            sni_host,
-            Some(&dns),
-            parallel_dns,
-            edge_scoring,
-            reserved_ptr.as_ref(),
-        )
-        .await;
-        drop(dial_guard);
-        let (stream, link) = dial_res?;
+        let mut dial_params = DialParams::new(race_delay, connect_timeout);
+        dial_params.sni_host = sni_host;
+        dial_params.dns = Some(&dns);
+        dial_params.parallel_dns_race = parallel_dns;
+        dial_params.cdn_edge_scoring = edge_scoring;
+        dial_params.pre_reserved = reserved_ptr.as_ref();
+        let dial_res =
+            dial_tcp_with_racing_reserved(&target, candidates, &scheduler, dial_params).await;
+        let (stream, link) = match dial_res {
+            Ok(v) => v,
+            Err(e) => {
+                drop(dial_guard);
+                return Err(e);
+            }
+        };
 
         let edge_ip = if edge_scoring {
             stream.peer_addr().ok().and_then(|a| match a {
@@ -369,6 +412,7 @@ impl QatiEngine {
 
         telemetry.record_policy(RoutePolicy::Combine);
         let guard = ConnGuard::acquire(link.clone());
+        drop(dial_guard);
         let shared = Arc::new(StreamAccounting {
             link,
             scheduler,
@@ -408,10 +452,11 @@ impl StreamAccounting {
         if n > 0 {
             let rx = self.rx_bytes.fetch_add(n, Relaxed) + n;
             self.link.add_rx_bytes(n);
-            if !self.marked_bulk.load(Relaxed) && rx + self.tx_bytes.load(Relaxed) >= 64 * 1024 {
-                if !self.marked_bulk.swap(true, Relaxed) {
-                    self.guard.mark_bulk();
-                }
+            if !self.marked_bulk.load(Relaxed)
+                && rx + self.tx_bytes.load(Relaxed) >= 64 * 1024
+                && !self.marked_bulk.swap(true, Relaxed)
+            {
+                self.guard.mark_bulk();
             }
         }
     }
@@ -420,10 +465,11 @@ impl StreamAccounting {
         if n > 0 {
             let tx = self.tx_bytes.fetch_add(n, Relaxed) + n;
             self.link.add_tx_bytes(n);
-            if !self.marked_bulk.load(Relaxed) && self.rx_bytes.load(Relaxed) + tx >= 64 * 1024 {
-                if !self.marked_bulk.swap(true, Relaxed) {
-                    self.guard.mark_bulk();
-                }
+            if !self.marked_bulk.load(Relaxed)
+                && self.rx_bytes.load(Relaxed) + tx >= 64 * 1024
+                && !self.marked_bulk.swap(true, Relaxed)
+            {
+                self.guard.mark_bulk();
             }
         }
     }

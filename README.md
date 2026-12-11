@@ -16,7 +16,7 @@ Qati combines multiple internet connections on a Windows 10/11 PC—such as USB-
 
 ## Install (Windows 10 / 11)
 
-1. Download **`Qati-v1.0.1-windows-x64.zip`** from the [Releases](https://github.com/P34SANT/Qati/releases) page.
+1. Download **`Qati-v1.0.2-windows-x64.zip`** from the [Releases](https://github.com/P34SANT/Qati/releases) page.
 2. Extract all files into one folder (keep **`wintun.dll`** in the same folder as **`qati.exe`**).
 3. Connect your USB phones (with USB tethering turned on), Wi-Fi, and/or Ethernet.
 4. Run **`qati.exe`**. Accept the Administrator prompt if you want to use VPN modes (`Proxy Only` mode works without Administrator rights).

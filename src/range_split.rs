@@ -1,7 +1,7 @@
 use crate::config::ExperimentalConfig;
 use crate::egress::{
-    copy_bidirectional_counted, dial_tcp_with_racing_reserved, AppByteTracker, DialTarget,
-    PinnedDnsResolver,
+    copy_bidirectional_counted, dial_tcp_with_racing_reserved, AppByteTracker, CopyContext,
+    DialParams, DialTarget, PinnedDnsResolver,
 };
 use crate::process::RoutePolicy;
 use crate::scheduler::{now_ms, ConnGuard, DialGuard, LinkState, Scheduler};
@@ -73,11 +73,25 @@ pub fn parse_splittable_http_get(buf: &[u8]) -> Option<HttpGetHead> {
         let (k, v) = line.split_once(':')?;
         let key = k.trim();
         let val = v.trim();
-        if key.eq_ignore_ascii_case("range") || key.eq_ignore_ascii_case("upgrade") {
+        if key.eq_ignore_ascii_case("range")
+            || key.eq_ignore_ascii_case("upgrade")
+            || key.eq_ignore_ascii_case("if-match")
+            || key.eq_ignore_ascii_case("if-none-match")
+            || key.eq_ignore_ascii_case("if-modified-since")
+            || key.eq_ignore_ascii_case("if-unmodified-since")
+            || key.eq_ignore_ascii_case("content-length")
+            || key.eq_ignore_ascii_case("transfer-encoding")
+        {
             return None;
         }
         if key.eq_ignore_ascii_case("host") {
-            host = val.split(':').next()?.trim().to_string();
+            let trimmed = val.trim();
+            host = if trimmed.starts_with('[') {
+                let end_b = trimmed.find(']')?;
+                trimmed[1..end_b].to_string()
+            } else {
+                trimmed.split(':').next()?.trim().to_string()
+            };
         }
         headers.push((key.to_string(), val.to_string()));
     }
@@ -120,29 +134,37 @@ impl HttpGetHead {
     }
 }
 
-struct ParsedRespHead {
-    header_len: usize,
-    status_code: u16,
-    content_length: Option<u64>,
-    accept_ranges_bytes: bool,
-    is_chunked: bool,
-    has_content_encoding: bool,
-    connection_close: bool,
-    content_range: Option<(u64, u64, u64)>,
-    if_range_validator: Option<String>,
+pub struct ParsedRespHead {
+    pub header_len: usize,
+    pub status_code: u16,
+    pub content_length: Option<u64>,
+    pub accept_ranges_bytes: bool,
+    pub is_chunked: bool,
+    pub has_content_encoding: bool,
+    pub connection_close: bool,
+    pub content_range: Option<(u64, u64, u64)>,
+    pub if_range_validator: Option<String>,
 }
 
-fn parse_content_range_bytes(val: &str) -> Option<(u64, u64, u64)> {
-    let rest = val.trim().strip_prefix("bytes ")?;
+pub fn parse_content_range_bytes(val: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = val.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let rest = &trimmed[6..];
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_s, end_s) = range_part.split_once('-')?;
     let start = start_s.trim().parse::<u64>().ok()?;
     let end = end_s.trim().parse::<u64>().ok()?;
     let total = total_part.trim().parse::<u64>().ok()?;
-    Some((start, end, total))
+    if start <= end && end < total {
+        Some((start, end, total))
+    } else {
+        None
+    }
 }
 
-fn rewrite_response_header_connection_close(raw_header: &[u8]) -> Vec<u8> {
+pub fn rewrite_response_header_connection_close(raw_header: &[u8]) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(raw_header) else {
         return raw_header.to_vec();
     };
@@ -170,7 +192,7 @@ fn rewrite_response_header_connection_close(raw_header: &[u8]) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn parse_http_resp_head(buf: &[u8]) -> Option<ParsedRespHead> {
+pub fn parse_http_resp_head(buf: &[u8]) -> Option<ParsedRespHead> {
     let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
     let text = std::str::from_utf8(&buf[..header_end]).ok()?;
     let mut lines = text.split("\r\n");
@@ -180,12 +202,14 @@ fn parse_http_resp_head(buf: &[u8]) -> Option<ParsedRespHead> {
         .nth(1)?
         .parse::<u16>()
         .ok()?;
+    let is_http_10 = status_line.to_ascii_uppercase().starts_with("HTTP/1.0");
 
-    let mut content_length = None;
+    let mut content_length: Option<u64> = None;
     let mut accept_ranges_bytes = false;
     let mut is_chunked = false;
     let mut has_content_encoding = false;
-    let mut connection_close = false;
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
     let mut content_range = None;
     let mut strong_etag: Option<String> = None;
     let mut last_modified: Option<String> = None;
@@ -198,7 +222,13 @@ fn parse_http_resp_head(buf: &[u8]) -> Option<ParsedRespHead> {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<u64>().ok();
+                let parsed_cl = val.parse::<u64>().ok()?;
+                if let Some(prev) = content_length {
+                    if prev != parsed_cl {
+                        return None; // Reject conflicting duplicate Content-Length headers
+                    }
+                }
+                content_length = Some(parsed_cl);
             } else if key.eq_ignore_ascii_case("accept-ranges")
                 && val.to_ascii_lowercase().contains("bytes")
             {
@@ -212,10 +242,14 @@ fn parse_http_resp_head(buf: &[u8]) -> Option<ParsedRespHead> {
                 && !val.eq_ignore_ascii_case("identity")
             {
                 has_content_encoding = true;
-            } else if key.eq_ignore_ascii_case("connection")
-                && val.to_ascii_lowercase().contains("close")
-            {
-                connection_close = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                let low = val.to_ascii_lowercase();
+                if low.contains("close") {
+                    saw_close = true;
+                }
+                if low.contains("keep-alive") {
+                    saw_keep_alive = true;
+                }
             } else if key.eq_ignore_ascii_case("content-range") {
                 content_range = parse_content_range_bytes(val);
             } else if key.eq_ignore_ascii_case("etag") && !val.starts_with("W/") && !val.is_empty()
@@ -227,6 +261,7 @@ fn parse_http_resp_head(buf: &[u8]) -> Option<ParsedRespHead> {
         }
     }
 
+    let connection_close = saw_close || (is_http_10 && !saw_keep_alive);
     Some(ParsedRespHead {
         header_len: header_end,
         status_code,
@@ -240,38 +275,78 @@ fn parse_http_resp_head(buf: &[u8]) -> Option<ParsedRespHead> {
     })
 }
 
+/// Computes the total number of remaining range chunks and validates overflow safety.
+pub fn compute_total_chunks(chunk0_sent: u64, total_len: u64, chunk_size: usize) -> Option<usize> {
+    if chunk_size == 0 || chunk0_sent >= total_len {
+        return Some(0);
+    }
+    let rem = total_len - chunk0_sent;
+    let step = chunk_size as u64;
+    let chunks_u64 = rem.div_ceil(step);
+    usize::try_from(chunks_u64).ok()
+}
+
+/// Computes `(start, end)` inclusive byte bounds for remaining chunk `idx` in O(1) without allocating a vector.
+pub fn compute_chunk_range(
+    chunk0_sent: u64,
+    total_len: u64,
+    chunk_size: usize,
+    idx: usize,
+) -> Option<(u64, u64)> {
+    if chunk_size == 0 || chunk0_sent >= total_len {
+        return None;
+    }
+    let step = chunk_size as u64;
+    let delta = (idx as u64).checked_mul(step)?;
+    let start = chunk0_sent.checked_add(delta)?;
+    if start >= total_len {
+        return None;
+    }
+    let end = start.saturating_add(step - 1).min(total_len - 1);
+    Some((start, end))
+}
+
+#[derive(Clone)]
+pub struct RangeSplitCtx {
+    pub proc_name: String,
+    pub scheduler: Arc<Scheduler>,
+    pub dns: Arc<PinnedDnsResolver>,
+    pub telemetry: Arc<TelemetryHub>,
+    pub race_delay: Duration,
+    pub connect_timeout: Duration,
+    pub experimental: ExperimentalConfig,
+}
+
 pub async fn handle_http_with_range_split<S>(
     mut client: S,
     head: HttpGetHead,
     dst: SocketAddr,
-    proc_name: String,
-    scheduler: Arc<Scheduler>,
-    dns: Arc<PinnedDnsResolver>,
-    telemetry: Arc<TelemetryHub>,
-    race_delay: Duration,
-    connect_timeout: Duration,
-    experimental: ExperimentalConfig,
+    ctx: RangeSplitCtx,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let RangeSplitCtx {
+        proc_name,
+        scheduler,
+        dns,
+        telemetry,
+        race_delay,
+        connect_timeout,
+        experimental,
+    } = ctx;
     let parallel_dns = experimental.use_parallel_dns_race();
     let edge_scoring = experimental.use_cdn_edge_scoring();
     let (candidates, dial_guard0) = scheduler.select_candidates_reserved(RoutePolicy::Combine);
     let reserved0 = dial_guard0.as_ref().map(|g| g.link().clone());
-    let dial_res = dial_tcp_with_racing_reserved(
-        &DialTarget::Addr(dst),
-        candidates,
-        &scheduler,
-        race_delay,
-        connect_timeout,
-        Some(&head.host),
-        Some(&dns),
-        parallel_dns,
-        edge_scoring,
-        reserved0.as_ref(),
-    )
-    .await;
+    let mut dial_params = DialParams::new(race_delay, connect_timeout);
+    dial_params.sni_host = Some(&head.host);
+    dial_params.dns = Some(&dns);
+    dial_params.parallel_dns_race = parallel_dns;
+    dial_params.cdn_edge_scoring = edge_scoring;
+    dial_params.pre_reserved = reserved0.as_ref();
+    let dial_res =
+        dial_tcp_with_racing_reserved(&DialTarget::Addr(dst), candidates, &scheduler, dial_params).await;
     drop(dial_guard0);
     let (mut remote0, link0) = dial_res?;
 
@@ -314,9 +389,18 @@ where
             let tracker = AppByteTracker::new(&telemetry, &proc_name, &link0.info.friendly_name);
             drop(guard0);
             let edge_fb = edge0_ip.map(|ip| (dns.clone(), ip));
-            let _ =
-                copy_bidirectional_counted(client, remote0, link0, None, Some(tracker), edge_fb)
-                    .await?;
+            let _ = copy_bidirectional_counted(
+                client,
+                remote0,
+                CopyContext {
+                    link: link0,
+                    dial_guard: None,
+                    app_tracker: Some(tracker),
+                    edge_feedback: edge_fb,
+                    timeouts: crate::egress::CopyTimeouts::default(),
+                },
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -352,9 +436,18 @@ where
             let tracker = AppByteTracker::new(&telemetry, &proc_name, &adapter_name);
             drop(guard0);
             let edge_fb = edge0_ip.map(|ip| (dns.clone(), ip));
-            let _ =
-                copy_bidirectional_counted(client, remote0, link0, None, Some(tracker), edge_fb)
-                    .await?;
+            let _ = copy_bidirectional_counted(
+                client,
+                remote0,
+                CopyContext {
+                    link: link0,
+                    dial_guard: None,
+                    app_tracker: Some(tracker),
+                    edge_feedback: edge_fb,
+                    timeouts: crate::egress::CopyTimeouts::default(),
+                },
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -443,21 +536,21 @@ where
         return Ok(());
     }
 
-    // 3. Build remaining range chunks [chunk0_sent .. total_len)
-    let mut ranges = Vec::new();
-    let mut offset = chunk0_sent;
-    while offset < total_len {
-        let end = (offset + chunk_size as u64 - 1).min(total_len - 1);
-        ranges.push((offset, end));
-        offset = end + 1;
-    }
-
-    let total_chunks = ranges.len();
-    let ranges = Arc::new(ranges);
+    // 3. Stream remaining range chunks [chunk0_sent .. total_len) with O(1) range computation.
+    let total_chunks = compute_total_chunks(chunk0_sent, total_len, chunk_size).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Content-Length exceeds addressable chunk count",
+        )
+    })?;
     let next_idx = Arc::new(AtomicUsize::new(0));
     let sem = Arc::new(Semaphore::new(max_inflight));
     let delivered_up_to = Arc::new(AtomicUsize::new(0));
-    type ChunkMsg = Result<(usize, Vec<u8>, Option<OwnedSemaphorePermit>), (usize, io::Error)>;
+    enum ChunkMsg {
+        Data(usize, Vec<u8>, Option<OwnedSemaphorePermit>),
+        Failed(usize, io::Error),
+        HedgeFailed(usize),
+    }
     let (tx, mut rx) = mpsc::channel::<ChunkMsg>(max_inflight + 4);
 
     let worker_count = if turbo {
@@ -465,12 +558,25 @@ where
     } else {
         (enabled_adapters * 2).clamp(2, 8).min(total_chunks)
     };
+    let split_start = Instant::now();
+    if telemetry.is_diag_enabled() {
+        telemetry.record_diag(
+            "range_split_start",
+            serde_json::json!({
+                "proc": &proc_name,
+                "dst": dst.to_string(),
+                "host": &head.host,
+                "total_len": total_len,
+                "chunk_size": chunk_size,
+                "workers": worker_count,
+            }),
+        );
+    }
     let head = Arc::new(head);
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut hedges: JoinSet<()> = JoinSet::new();
 
     for _ in 0..worker_count {
-        let ranges = ranges.clone();
         let next_idx = next_idx.clone();
         let sem = sem.clone();
         let delivered_up_to = delivered_up_to.clone();
@@ -485,18 +591,20 @@ where
         workers.spawn(async move {
             let mut pooled: Option<PooledConn> = None;
             loop {
-                let idx = next_idx.fetch_add(1, Relaxed);
-                if idx >= ranges.len() {
-                    break;
-                }
+                // Acquire permit BEFORE claiming a chunk index so out-of-order workers can never
+                // starve the worker owning `expect_idx` from obtaining a semaphore permit.
                 let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let idx = next_idx.fetch_add(1, Relaxed);
+                let Some((start, end)) = compute_chunk_range(chunk0_sent, total_len, chunk_size, idx) else {
+                    drop(permit);
                     break;
                 };
                 if idx < delivered_up_to.load(Relaxed) {
                     drop(permit);
                     continue;
                 }
-                let (start, end) = ranges[idx];
                 let expected = (end - start + 1) as usize;
 
                 let mut fetched = None;
@@ -507,21 +615,23 @@ where
                     }
                     match fetch_range_chunk(
                         &mut pooled,
-                        &head,
-                        validator.as_deref(),
-                        dst,
-                        start,
-                        end,
-                        total_len,
-                        expected,
-                        &proc_name,
-                        &scheduler,
-                        &dns,
-                        &telemetry,
-                        race_delay,
-                        connect_timeout,
-                        experimental,
-                        &exclude_if_indices,
+                        ChunkFetchCtx {
+                            head: &head,
+                            if_range_validator: validator.as_deref(),
+                            dst,
+                            start,
+                            end,
+                            total_len,
+                            expected,
+                            proc_name: &proc_name,
+                            scheduler: &scheduler,
+                            dns: &dns,
+                            telemetry: &telemetry,
+                            race_delay,
+                            connect_timeout,
+                            experimental,
+                            exclude_if_indices: &exclude_if_indices,
+                        },
                     )
                     .await
                     {
@@ -529,7 +639,20 @@ where
                             fetched = Some(data);
                             break;
                         }
-                        Err((failed_if, _err)) => {
+                        Err((failed_if, err)) => {
+                            if telemetry.is_diag_enabled() {
+                                telemetry.record_diag(
+                                    "range_split_chunk_err",
+                                    serde_json::json!({
+                                        "proc": &proc_name,
+                                        "dst": dst.to_string(),
+                                        "chunk_idx": idx,
+                                        "if_idx": failed_if,
+                                        "attempt": attempt,
+                                        "err": err.to_string(),
+                                    }),
+                                );
+                            }
                             if let Some(if_idx) = failed_if {
                                 if if_idx != 0 && !exclude_if_indices.contains(&if_idx) {
                                     exclude_if_indices.push(if_idx);
@@ -548,32 +671,35 @@ where
                 }
 
                 let Some(data) = fetched else {
+                    if idx < delivered_up_to.load(Relaxed) {
+                        drop(permit);
+                        continue;
+                    }
                     let _ = tx
-                        .send(Err((
+                        .send(ChunkMsg::Failed(
                             idx,
                             io::Error::new(
                                 io::ErrorKind::BrokenPipe,
                                 format!("range chunk {start}-{end} failed after 3 attempts"),
                             ),
-                        )))
+                        ))
                         .await;
                     return;
                 };
 
-                if tx.send(Ok((idx, data, Some(permit)))).await.is_err() {
+                if tx.send(ChunkMsg::Data(idx, data, Some(permit))).await.is_err() {
                     break;
                 }
             }
         });
     }
 
-    // 4. Reorder and write chunks sequentially to client, with Tail-at-Scale speculative
-    //    hedging. Downgrade `tx` to a WeakSender so `rx.recv()` cleanly returns `None`
-    //    if all workers exit instead of deadlocking forever.
+    // 4. Reorder and write chunks sequentially to client, with bounded Tail-at-Scale hedging.
     let hedge_tx = tx.downgrade();
     drop(tx);
     let mut pending: BTreeMap<usize, (Vec<u8>, Option<OwnedSemaphorePermit>)> = BTreeMap::new();
-    let mut hedged_indices: HashSet<usize> = HashSet::new();
+    let mut hedged_counts: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
+    let mut active_hedges: HashSet<usize> = HashSet::new();
     let mut expect_idx = 0usize;
     let mut expect_wait_start = Instant::now();
     let hedge_after = if turbo {
@@ -583,8 +709,10 @@ where
     };
 
     while expect_idx < total_chunks {
-        let should_arm_hedge =
-            (!pending.is_empty() || expect_idx > 0) && !hedged_indices.contains(&expect_idx);
+        let attempts_for_expect = hedged_counts.get(&expect_idx).copied().unwrap_or(0);
+        let should_arm_hedge = (!pending.is_empty() || expect_idx > 0)
+            && !active_hedges.contains(&expect_idx)
+            && attempts_for_expect < 2;
         let msg = if should_arm_hedge {
             let eff_delay = if pending.is_empty() {
                 hedge_after.saturating_mul(2)
@@ -624,10 +752,30 @@ where
 
         if let Some(chunk_res) = msg {
             let (idx, data, permit) = match chunk_res {
-                Ok(v) => v,
-                Err((err_idx, e)) => {
+                ChunkMsg::Data(idx, data, permit) => (idx, data, permit),
+                ChunkMsg::HedgeFailed(h_idx) => {
+                    active_hedges.remove(&h_idx);
+                    if h_idx == expect_idx {
+                        expect_wait_start = Instant::now();
+                    }
+                    continue;
+                }
+                ChunkMsg::Failed(err_idx, e) => {
                     if err_idx < expect_idx || pending.contains_key(&err_idx) {
                         continue;
+                    }
+                    if telemetry.is_diag_enabled() {
+                        telemetry.record_diag(
+                            "range_split_end",
+                            serde_json::json!({
+                                "proc": &proc_name,
+                                "dst": dst.to_string(),
+                                "host": &head.host,
+                                "total_len": total_len,
+                                "dur_ms": split_start.elapsed().as_millis() as u64,
+                                "err": e.to_string(),
+                            }),
+                        );
                     }
                     workers.abort_all();
                     hedges.abort_all();
@@ -635,10 +783,10 @@ where
                 }
             };
             if idx < expect_idx || pending.contains_key(&idx) {
-                // Already delivered (e.g. hedge won first) -> drop duplicate & release permit.
                 drop(permit);
                 continue;
             }
+            active_hedges.remove(&idx);
             pending.insert(idx, (data, permit));
             while let Some((chunk_data, chunk_permit)) = pending.remove(&expect_idx) {
                 if let Err(e) = client.write_all(&chunk_data).await {
@@ -651,10 +799,31 @@ where
                 delivered_up_to.store(expect_idx, Relaxed);
                 expect_wait_start = Instant::now();
             }
-        } else if hedged_indices.insert(expect_idx) {
-            if let Some(h_tx) = hedge_tx.upgrade() {
+        } else if !active_hedges.contains(&expect_idx)
+            && hedged_counts.get(&expect_idx).copied().unwrap_or(0) < 2
+        {
+            if let (Some(h_tx), Some((start, end))) = (
+                hedge_tx.upgrade(),
+                compute_chunk_range(chunk0_sent, total_len, chunk_size, expect_idx),
+            ) {
                 let idx = expect_idx;
-                let (start, end) = ranges[idx];
+                active_hedges.insert(idx);
+                let hedge_attempt = {
+                    let c = hedged_counts.entry(idx).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                if telemetry.is_diag_enabled() {
+                    telemetry.record_diag(
+                        "range_split_hedge",
+                        serde_json::json!({
+                            "proc": &proc_name,
+                            "dst": dst.to_string(),
+                            "chunk_idx": idx,
+                            "attempt": hedge_attempt,
+                        }),
+                    );
+                }
                 let expected = (end - start + 1) as usize;
                 let h_head = head.clone();
                 let h_val = if_range_validator.clone();
@@ -664,27 +833,34 @@ where
                 let h_proc = proc_name.clone();
                 hedges.spawn(async move {
                     let mut temp_pool: Option<PooledConn> = None;
-                    if let Ok(data) = fetch_range_chunk(
+                    match fetch_range_chunk(
                         &mut temp_pool,
-                        &h_head,
-                        h_val.as_deref(),
-                        dst,
-                        start,
-                        end,
-                        total_len,
-                        expected,
-                        &h_proc,
-                        &h_sched,
-                        &h_dns,
-                        &h_tel,
-                        race_delay,
-                        connect_timeout,
-                        experimental,
-                        &[],
+                        ChunkFetchCtx {
+                            head: &h_head,
+                            if_range_validator: h_val.as_deref(),
+                            dst,
+                            start,
+                            end,
+                            total_len,
+                            expected,
+                            proc_name: &h_proc,
+                            scheduler: &h_sched,
+                            dns: &h_dns,
+                            telemetry: &h_tel,
+                            race_delay,
+                            connect_timeout,
+                            experimental,
+                            exclude_if_indices: &[],
+                        },
                     )
                     .await
                     {
-                        let _ = h_tx.send(Ok((idx, data, None))).await;
+                        Ok(data) => {
+                            let _ = h_tx.send(ChunkMsg::Data(idx, data, None)).await;
+                        }
+                        Err(_) => {
+                            let _ = h_tx.send(ChunkMsg::HedgeFailed(idx)).await;
+                        }
                     }
                 });
             }
@@ -693,35 +869,80 @@ where
 
     workers.abort_all();
     hedges.abort_all();
+    if telemetry.is_diag_enabled() {
+        telemetry.record_diag(
+            "range_split_end",
+            serde_json::json!({
+                "proc": &proc_name,
+                "dst": dst.to_string(),
+                "host": &head.host,
+                "total_len": total_len,
+                "dur_ms": split_start.elapsed().as_millis() as u64,
+                "err": serde_json::Value::Null,
+            }),
+        );
+    }
     let _ = client.shutdown().await;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn fetch_range_chunk(
-    pooled: &mut Option<PooledConn>,
-    head: &HttpGetHead,
-    if_range_validator: Option<&str>,
+struct ChunkFetchCtx<'a> {
+    head: &'a HttpGetHead,
+    if_range_validator: Option<&'a str>,
     dst: SocketAddr,
     start: u64,
     end: u64,
     total_len: u64,
     expected: usize,
-    proc_name: &str,
-    scheduler: &Arc<Scheduler>,
-    dns: &Arc<PinnedDnsResolver>,
-    telemetry: &Arc<TelemetryHub>,
+    proc_name: &'a str,
+    scheduler: &'a Arc<Scheduler>,
+    dns: &'a Arc<PinnedDnsResolver>,
+    telemetry: &'a Arc<TelemetryHub>,
     race_delay: Duration,
     connect_timeout: Duration,
     experimental: ExperimentalConfig,
-    exclude_if_indices: &[u32],
+    exclude_if_indices: &'a [u32],
+}
+
+async fn fetch_range_chunk(
+    pooled: &mut Option<PooledConn>,
+    ctx: ChunkFetchCtx<'_>,
 ) -> Result<Vec<u8>, (Option<u32>, io::Error)> {
+    let ChunkFetchCtx {
+        head,
+        if_range_validator,
+        dst,
+        start,
+        end,
+        total_len,
+        expected,
+        proc_name,
+        scheduler,
+        dns,
+        telemetry,
+        race_delay,
+        connect_timeout,
+        experimental,
+        exclude_if_indices,
+    } = ctx;
     let parallel_dns = experimental.use_parallel_dns_race();
     let edge_scoring = experimental.use_cdn_edge_scoring();
     let turbo = experimental.use_turbo_chunking();
     let req = head.build_range_request(start, end, if_range_validator);
 
-    // 1. Try reusing the worker's warm HTTP/1.1 Keep-Alive connection if its adapter is healthy.
+    let dial_ctx = DialFreshCtx {
+        head,
+        dst,
+        proc_name,
+        scheduler,
+        dns,
+        telemetry,
+        race_delay,
+        connect_timeout,
+        parallel_dns,
+        edge_scoring,
+    };
+
     let mut reused = false;
     let (mut remote, link, edge_ip, app_counter) = if let Some(conn) = pooled.take() {
         let now = now_ms();
@@ -735,89 +956,51 @@ async fn fetch_range_chunk(
             (conn.stream, conn.link, conn.edge_ip, conn.app_counter)
         } else {
             drop(conn);
-            dial_fresh_range_conn(
-                head,
-                dst,
-                proc_name,
-                scheduler,
-                dns,
-                telemetry,
-                race_delay,
-                connect_timeout,
-                parallel_dns,
-                edge_scoring,
-                exclude_if_indices,
-            )
-            .await?
+            dial_fresh_range_conn(&dial_ctx, exclude_if_indices).await?
         }
     } else {
-        dial_fresh_range_conn(
-            head,
-            dst,
-            proc_name,
-            scheduler,
-            dns,
-            telemetry,
-            race_delay,
-            connect_timeout,
-            parallel_dns,
-            edge_scoring,
-            exclude_if_indices,
-        )
-        .await?
+        dial_fresh_range_conn(&dial_ctx, exclude_if_indices).await?
     };
 
     let guard = ConnGuard::acquire(link.clone());
     guard.mark_bulk();
 
-    // If a pooled Keep-Alive socket closed server-side before or right after our request,
-    // transparently redial once without penalizing the adapter or burning a retry attempt.
     let write_ok = remote.write_all(&req).await.is_ok();
-    if write_ok {
+    let failed_reused_if: Option<u32> = if write_ok {
         link.add_tx_bytes(req.len() as u64);
-        match read_range_response(
-            pooled,
-            remote,
-            link.clone(),
-            edge_ip,
-            app_counter,
+        let r_ctx = ReadChunkCtx {
+            if_range_validator,
             start,
             end,
             total_len,
             expected,
             dns,
             turbo,
-        )
-        .await
-        {
+        };
+        match read_range_response(pooled, remote, link.clone(), edge_ip, app_counter, r_ctx).await {
             Ok(data) => return Ok(data),
             Err(e) if !reused => return Err(e),
-            Err(_) => {
-                // Reused keep-alive socket died (e.g. server closed after 1 response) -> fall through to fresh dial.
-            }
+            Err((failed_if, _)) => failed_if,
         }
     } else if !reused {
         return Err((
             Some(link.info.if_index),
             io::Error::new(io::ErrorKind::BrokenPipe, "range request write failed"),
         ));
-    }
+    } else {
+        Some(link.info.if_index)
+    };
 
     drop(guard);
-    let (mut fresh_stream, fresh_link, fresh_edge, fresh_counter) = dial_fresh_range_conn(
-        head,
-        dst,
-        proc_name,
-        scheduler,
-        dns,
-        telemetry,
-        race_delay,
-        connect_timeout,
-        parallel_dns,
-        edge_scoring,
-        exclude_if_indices,
-    )
-    .await?;
+    let mut fresh_exclude = exclude_if_indices.to_vec();
+    if let Some(if_idx) = failed_reused_if {
+        if if_idx != 0 && !fresh_exclude.contains(&if_idx) {
+            fresh_exclude.push(if_idx);
+        }
+    }
+
+    let (mut fresh_stream, fresh_link, fresh_edge, fresh_counter) =
+        dial_fresh_range_conn(&dial_ctx, &fresh_exclude).await?;
     let fresh_guard = ConnGuard::acquire(fresh_link.clone());
     fresh_guard.mark_bulk();
     fresh_stream
@@ -825,38 +1008,45 @@ async fn fetch_range_chunk(
         .await
         .map_err(|e| (Some(fresh_link.info.if_index), e))?;
     fresh_link.add_tx_bytes(req.len() as u64);
-    read_range_response(
-        pooled,
-        fresh_stream,
-        fresh_link,
-        fresh_edge,
-        fresh_counter,
+    let r_ctx = ReadChunkCtx {
+        if_range_validator,
         start,
         end,
         total_len,
         expected,
         dns,
         turbo,
+    };
+    read_range_response(
+        pooled,
+        fresh_stream,
+        fresh_link,
+        fresh_edge,
+        fresh_counter,
+        r_ctx,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dial_fresh_range_conn(
-    head: &HttpGetHead,
+struct DialFreshCtx<'a> {
+    head: &'a HttpGetHead,
     dst: SocketAddr,
-    proc_name: &str,
-    scheduler: &Arc<Scheduler>,
-    dns: &Arc<PinnedDnsResolver>,
-    telemetry: &Arc<TelemetryHub>,
+    proc_name: &'a str,
+    scheduler: &'a Arc<Scheduler>,
+    dns: &'a Arc<PinnedDnsResolver>,
+    telemetry: &'a Arc<TelemetryHub>,
     race_delay: Duration,
     connect_timeout: Duration,
     parallel_dns: bool,
     edge_scoring: bool,
+}
+
+async fn dial_fresh_range_conn(
+    ctx: &DialFreshCtx<'_>,
     exclude_if_indices: &[u32],
 ) -> Result<(TcpStream, Arc<LinkState>, Option<Ipv4Addr>, Arc<AppCounter>), (Option<u32>, io::Error)>
 {
-    let mut candidates = scheduler.select_candidates(RoutePolicy::Combine);
+    let mut candidates = ctx.scheduler.select_candidates(RoutePolicy::Combine);
     if !exclude_if_indices.is_empty() && candidates.len() > 1 {
         let filtered: Vec<Arc<LinkState>> = candidates
             .iter()
@@ -870,23 +1060,24 @@ async fn dial_fresh_range_conn(
     let dial_guard = candidates.first().cloned().map(DialGuard::acquire);
     let reserved_ptr = dial_guard.as_ref().map(|g| g.link().clone());
 
+    let mut params = DialParams::new(ctx.race_delay, ctx.connect_timeout);
+    params.sni_host = Some(&ctx.head.host);
+    params.dns = Some(ctx.dns);
+    params.parallel_dns_race = ctx.parallel_dns;
+    params.cdn_edge_scoring = ctx.edge_scoring;
+    params.pre_reserved = reserved_ptr.as_ref();
+
     let (remote, link) = dial_tcp_with_racing_reserved(
-        &DialTarget::Addr(dst),
+        &DialTarget::Addr(ctx.dst),
         candidates,
-        scheduler,
-        race_delay,
-        connect_timeout,
-        Some(&head.host),
-        Some(dns),
-        parallel_dns,
-        edge_scoring,
-        reserved_ptr.as_ref(),
+        ctx.scheduler,
+        params,
     )
     .await
     .map_err(|e| (None, e))?;
     drop(dial_guard);
 
-    let edge_ip = if edge_scoring {
+    let edge_ip = if ctx.edge_scoring {
         match remote.peer_addr() {
             Ok(SocketAddr::V4(v4)) => Some(*v4.ip()),
             _ => None,
@@ -894,24 +1085,39 @@ async fn dial_fresh_range_conn(
     } else {
         None
     };
-    let app_counter = telemetry.register_app_counter(proc_name, &link.info.friendly_name);
+    let app_counter = ctx
+        .telemetry
+        .register_app_counter(ctx.proc_name, &link.info.friendly_name);
     Ok((remote, link, edge_ip, app_counter))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ReadChunkCtx<'a> {
+    if_range_validator: Option<&'a str>,
+    start: u64,
+    end: u64,
+    total_len: u64,
+    expected: usize,
+    dns: &'a Arc<PinnedDnsResolver>,
+    turbo: bool,
+}
+
 async fn read_range_response(
     pooled: &mut Option<PooledConn>,
     mut remote: TcpStream,
     link: Arc<LinkState>,
     edge_ip: Option<Ipv4Addr>,
     app_counter: Arc<AppCounter>,
-    start: u64,
-    end: u64,
-    total_len: u64,
-    expected: usize,
-    dns: &Arc<PinnedDnsResolver>,
-    turbo: bool,
+    ctx: ReadChunkCtx<'_>,
 ) -> Result<Vec<u8>, (Option<u32>, io::Error)> {
+    let ReadChunkCtx {
+        if_range_validator,
+        start,
+        end,
+        total_len,
+        expected,
+        dns,
+        turbo,
+    } = ctx;
     let if_idx = link.info.if_index;
     let chunk_start = Instant::now();
     let mut hdr_buf = Vec::with_capacity(2048);
@@ -958,6 +1164,19 @@ async fn read_range_response(
                     ),
                 ));
             }
+            if let (Some(expected_val), Some(ref resp_val)) =
+                (if_range_validator, &p.if_range_validator)
+            {
+                if resp_val != expected_val {
+                    return Err((
+                        Some(if_idx),
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "resource validator changed mid-download (If-Range mismatch)",
+                        ),
+                    ));
+                }
+            }
             if let Some(cl) = p.content_length {
                 if cl != expected as u64 {
                     return Err((
@@ -969,14 +1188,16 @@ async fn read_range_response(
                     ));
                 }
             }
-            if let Some((cr_start, cr_end, cr_total)) = p.content_range {
-                if cr_start != start || cr_end != end || cr_total != total_len {
+            match p.content_range {
+                Some((cr_start, cr_end, cr_total))
+                    if cr_start == start && cr_end == end && cr_total == total_len => {}
+                other => {
                     return Err((
                         Some(if_idx),
                         io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
-                                "Content-Range mismatch: got {cr_start}-{cr_end}/{cr_total}, expected {start}-{end}/{total_len}"
+                                "invalid or missing Content-Range: got {other:?}, expected {start}-{end}/{total_len}"
                             ),
                         ),
                     ));
@@ -1000,7 +1221,7 @@ async fn read_range_response(
         ));
     }
 
-    // 2. Read remaining chunk body directly into exact-sized output Vec (no second 512 KB copy!).
+    // 2. Read remaining chunk body directly into exact-sized output Vec.
     let mut body = vec![0u8; expected];
     let mut filled = initial_body.len();
     if filled > 0 {
@@ -1009,7 +1230,7 @@ async fn read_range_response(
     let body_start = Instant::now();
     let mut last_window_ts = Instant::now();
     let mut last_window_bytes = filled;
-    let mut server_wants_close = parsed.connection_close;
+    let mut server_wants_close = parsed.connection_close || parsed.content_length.is_none();
 
     while filled < expected {
         let want = (expected - filled).min(64 * 1024);
@@ -1031,18 +1252,13 @@ async fn read_range_response(
         app_counter.add_rx(n64);
         filled += n;
 
-        // Cellular ramp-up safe slow-chunk killer: never kill while adapter is ramping up,
-        // and check *recent* window throughput rather than penalizing TCP slow-start.
-        if turbo && !link.ramping_up.load(Relaxed) {
-            if body_start.elapsed() >= SLOW_CHUNK_ELAPSED
-                && last_window_ts.elapsed() >= Duration::from_millis(1200)
-            {
-                let dt = last_window_ts.elapsed().as_secs_f64().max(0.1);
-                let recent_bps =
-                    ((filled.saturating_sub(last_window_bytes)) as f64 / dt) as u64;
-                last_window_ts = Instant::now();
-                last_window_bytes = filled;
+        if turbo && !link.ramping_up.load(Relaxed) && last_window_ts.elapsed() >= Duration::from_millis(1200) {
+            let dt = last_window_ts.elapsed().as_secs_f64().max(0.1);
+            let recent_bps = ((filled.saturating_sub(last_window_bytes)) as f64 / dt) as u64;
+            last_window_ts = Instant::now();
+            last_window_bytes = filled;
 
+            if body_start.elapsed() >= SLOW_CHUNK_ELAPSED {
                 let adapter_rx_bps = link.rx_bps.load(Relaxed);
                 let min_bps = (adapter_rx_bps / 4).max(SLOW_CHUNK_FLOOR_BPS);
                 if adapter_rx_bps >= SLOW_CHUNK_ADAPTER_ACTIVE_BPS && recent_bps < min_bps {
@@ -1062,7 +1278,6 @@ async fn read_range_response(
         ));
     }
 
-    // Return the warmed-up TCP socket to the worker's Keep-Alive pool if clean & exact.
     if !server_wants_close {
         *pooled = Some(PooledConn {
             stream: remote,
@@ -1212,13 +1427,15 @@ mod tests {
                 vpn_side,
                 head,
                 srv_addr,
-                "test.exe".into(),
-                sched_c,
-                dns,
-                telemetry,
-                Duration::from_millis(200),
-                Duration::from_secs(3),
-                ExperimentalConfig::default(),
+                RangeSplitCtx {
+                    proc_name: "test.exe".into(),
+                    scheduler: sched_c,
+                    dns,
+                    telemetry,
+                    race_delay: Duration::from_millis(200),
+                    connect_timeout: Duration::from_secs(3),
+                    experimental: ExperimentalConfig::default(),
+                },
             )
             .await
             .unwrap();
@@ -1335,13 +1552,15 @@ mod tests {
                 vpn_side,
                 head,
                 srv_addr,
-                "test.exe".into(),
-                sched,
-                dns,
-                telemetry,
-                Duration::from_millis(200),
-                Duration::from_secs(3),
-                exp,
+                RangeSplitCtx {
+                    proc_name: "test.exe".into(),
+                    scheduler: sched,
+                    dns,
+                    telemetry,
+                    race_delay: Duration::from_millis(200),
+                    connect_timeout: Duration::from_secs(3),
+                    experimental: exp,
+                },
             )
             .await
             .unwrap();
@@ -1472,13 +1691,15 @@ mod tests {
                 vpn_side,
                 head,
                 srv_addr,
-                "test.exe".into(),
-                sched,
-                dns,
-                telemetry,
-                Duration::from_millis(200),
-                Duration::from_secs(3),
-                exp,
+                RangeSplitCtx {
+                    proc_name: "test.exe".into(),
+                    scheduler: sched,
+                    dns,
+                    telemetry,
+                    race_delay: Duration::from_millis(200),
+                    connect_timeout: Duration::from_secs(3),
+                    experimental: exp,
+                },
             )
             .await
             .unwrap();

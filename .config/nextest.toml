@@ -1,0 +1,12 @@
+[profile.default]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 3 }
+leak-timeout = "500ms"
+test-threads = "num-cpus"
+
+[profile.ci]
+retries = 1
+fail-fast = false
+slow-timeout = { period = "45s", terminate-after = 2 }
+leak-timeout = "500ms"

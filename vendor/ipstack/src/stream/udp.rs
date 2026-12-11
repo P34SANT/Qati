@@ -77,18 +77,24 @@ impl IpStackUdpStream {
         )
     }
 
-    fn create_rev_packet(&self, ttl: u8, mut payload: Vec<u8>) -> std::io::Result<NetworkPacket> {
+    fn create_rev_packet(&self, ttl: u8, payload: Vec<u8>) -> std::io::Result<NetworkPacket> {
         const UHS: usize = 8; // udp header size is 8
         match (self.dst_addr.ip(), self.src_addr.ip()) {
             (std::net::IpAddr::V4(dst), std::net::IpAddr::V4(src)) => {
                 let mut ip_h = Ipv4Header::new(0, ttl, IpNumber::UDP, dst.octets(), src.octets()).map_err(IpStackError::from)?;
-                let line_buffer = self.mtu.saturating_sub((ip_h.header_len() + UHS) as u16);
-                payload.truncate(line_buffer as usize);
+                let line_buffer = self.mtu.saturating_sub((ip_h.header_len() + UHS) as u16) as usize;
+                if payload.len() > line_buffer {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("UDP payload {} bytes exceeds MTU payload cap {}", payload.len(), line_buffer),
+                    ));
+                }
                 ip_h.set_payload_len(payload.len() + UHS).map_err(IpStackError::from)?;
                 let udp_header = UdpHeader::with_ipv4_checksum(self.dst_addr.port(), self.src_addr.port(), &ip_h, &payload)
                     .map_err(IpStackError::from)?;
                 Ok(NetworkPacket {
                     ip: IpHeader::Ipv4(ip_h),
+                    ip_protocol: IpNumber::UDP,
                     transport: TransportHeader::Udp(udp_header),
                     payload: Some(SharedPayload::from_vec(payload)),
                 })
@@ -103,20 +109,24 @@ impl IpStackUdpStream {
                     source: dst.octets(),
                     destination: src.octets(),
                 };
-                let line_buffer = self.mtu.saturating_sub((ip_h.header_len() + UHS) as u16);
-
-                payload.truncate(line_buffer as usize);
-
+                let line_buffer = self.mtu.saturating_sub((ip_h.header_len() + UHS) as u16) as usize;
+                if payload.len() > line_buffer {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("UDP payload {} bytes exceeds MTU payload cap {}", payload.len(), line_buffer),
+                    ));
+                }
                 ip_h.payload_length = (payload.len() + UHS) as u16;
                 let udp_header = UdpHeader::with_ipv6_checksum(self.dst_addr.port(), self.src_addr.port(), &ip_h, &payload)
                     .map_err(IpStackError::from)?;
                 Ok(NetworkPacket {
                     ip: IpHeader::Ipv6(ip_h),
+                    ip_protocol: IpNumber::UDP,
                     transport: TransportHeader::Udp(udp_header),
                     payload: Some(SharedPayload::from_vec(payload)),
                 })
             }
-            _ => unreachable!(),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "IP version mismatch")),
         }
     }
 
@@ -170,10 +180,6 @@ impl AsyncRead for IpStackUdpStream {
             buf.put_slice(&p[..n]);
             return std::task::Poll::Ready(Ok(()));
         }
-        if matches!(self.timeout.as_mut().poll(cx), std::task::Poll::Ready(_)) {
-            return std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::TimedOut)));
-        }
-
         match self.stream_receiver.poll_recv(cx) {
             std::task::Poll::Ready(Some(p)) => {
                 self.reset_timeout();
@@ -186,18 +192,21 @@ impl AsyncRead for IpStackUdpStream {
                 std::task::Poll::Ready(Ok(()))
             }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
-            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Pending => {
+                if matches!(self.timeout.as_mut().poll(cx), std::task::Poll::Ready(_)) {
+                    std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
         }
     }
 }
 
 impl AsyncWrite for IpStackUdpStream {
-    fn poll_write(mut self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
-        self.reset_timeout();
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
         let packet = self.create_rev_packet(TTL, buf.to_vec())?;
         self.up_pkt_sender.send(packet).or(Err(std::io::ErrorKind::UnexpectedEof))?;
-        // Report full datagram consumed so `write_all` never splits a truncated datagram
-        // into a second corrupted UDP packet.
         std::task::Poll::Ready(Ok(buf.len()))
     }
 

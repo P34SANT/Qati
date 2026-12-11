@@ -1,11 +1,11 @@
 use crate::scheduler::{now_ms, LinkState};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-const ISP_BLOCK_TTL: Duration = Duration::from_secs(300);
+const ISP_BLOCK_TTL: Duration = Duration::from_secs(90);
 const DEST_OK_TTL: Duration = Duration::from_secs(120);
 const RAMP_UP_GRACE_MS: u64 = 6_000;
 const SBD_WINDOW_SAMPLES: usize = 40;
@@ -33,7 +33,7 @@ struct AdapterTrack {
     bps_samples: VecDeque<u64>,
     last_probe_seq: u64,
     last_probe_rtt: u64,
-    probe_rtt_deltas: VecDeque<f64>,
+    probe_rtt_deltas: VecDeque<(u64, f64)>,
     stall_ticks: u32,
     zero_delta_ticks: u32,
     low_util_ticks: u32,
@@ -136,6 +136,27 @@ impl Autopilot {
             }
         }
         false
+    }
+
+    /// Purges cached ISP-block entries and stale backoff state when an adapter's IP/route changes.
+    pub fn clear_adapter(&self, if_index: u32) {
+        if if_index == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.isp_blocks.write() {
+            g.retain(|&(idx, _), _| idx != if_index);
+        }
+        if let Ok(mut g) = self.tracks.lock() {
+            for tr in g.values_mut() {
+                if tr.if_index == if_index {
+                    tr.backoff_level = 0;
+                    tr.distinct_fail_ips.clear();
+                    tr.stall_ticks = 0;
+                    tr.zero_delta_ticks = 0;
+                    tr.low_util_ticks = 0;
+                }
+            }
+        }
     }
 
     /// Reorders `candidates` so adapters known to be ISP-blocked for `dst_ip` move to the back
@@ -362,28 +383,36 @@ impl Autopilot {
             .filter(|l| l.enabled.load(Relaxed) && !l.is_cap_reached())
             .collect();
 
-        let active_flowing_count = enabled_healthy
-            .iter()
-            .filter(|l| l.rx_bps.load(Relaxed) + l.tx_bps.load(Relaxed) >= 64 * 1024)
-            .count();
+        let is_live_flowing = |l: &&Arc<LinkState>| -> bool {
+            let smooth = l.rx_bps.load(Relaxed).saturating_add(l.tx_bps.load(Relaxed));
+            let raw = l.recent_delta_bps.load(Relaxed);
+            if raw != u64::MAX {
+                raw >= 64 * 1024 && smooth >= 32 * 1024
+            } else {
+                smooth >= 64 * 1024
+            }
+        };
 
         let mut any_ramping = false;
         let mut congested_name: Option<String> = None;
         let mut stalled_name: Option<String> = None;
 
         for link in &enabled_healthy {
+            let sibling_flowing = enabled_healthy
+                .iter()
+                .any(|other| !Arc::ptr_eq(other, link) && is_live_flowing(other));
             let key = track_key(link);
             let tr = tracks.entry(key).or_default();
             tr.if_index = link.info.if_index;
 
             let rx_bps = link.rx_bps.load(Relaxed);
             let tx_bps = link.tx_bps.load(Relaxed);
-            let total_bps = rx_bps + tx_bps;
+            let total_bps = rx_bps.saturating_add(tx_bps);
             let raw_delta = link.recent_delta_bps.load(Relaxed);
             let bulk = link.active_bulk_conns.load(Relaxed);
             let bloat = link.bloat_ratio();
+            let probe_seq = link.probe_seq.load(Acquire);
             let probe_rtt = link.probe_ewma_rtt_ms.load(Relaxed);
-            let probe_seq = link.probe_seq.load(Relaxed);
 
             // 1. Update rolling 4s total_bps samples (16 x 250ms) and burst timer.
             if tr.bps_samples.len() >= 16 {
@@ -421,7 +450,7 @@ impl Autopilot {
                     if tr.probe_rtt_deltas.len() >= SBD_WINDOW_SAMPLES {
                         tr.probe_rtt_deltas.pop_front();
                     }
-                    tr.probe_rtt_deltas.push_back(delta);
+                    tr.probe_rtt_deltas.push_back((now, delta));
                 }
                 tr.last_probe_rtt = probe_rtt;
                 tr.last_probe_seq = probe_seq;
@@ -462,7 +491,7 @@ impl Autopilot {
             // 3. Fast Stall Watchdog (~2.0s via raw_delta / total_bps).
             if bulk > 0 && effective_instant_bps < 16 * 1024 && !ramping {
                 tr.stall_ticks = tr.stall_ticks.saturating_add(1);
-                if (dead_stall || tr.stall_ticks >= STALL_TRIGGER_TICKS) && active_flowing_count >= 1 {
+                if (dead_stall || tr.stall_ticks >= STALL_TRIGGER_TICKS) && sibling_flowing {
                     link.soft_drain_until_ms.store(now + SOFT_DRAIN_MS, Relaxed);
                     if stalled_name.is_none() {
                         stalled_name = Some(link.info.friendly_name.clone());
@@ -512,7 +541,8 @@ impl Autopilot {
                         || total_bps >= (tr.last_eval_bps.saturating_mul(105) / 100);
                     let per_flow_bps = total_bps / bulk.max(1) as u64;
                     let carrier_stream_cap = per_flow_bps > 40 * 1024 && per_flow_bps < 800 * 1024;
-                    if grew && (total_bps > tr.last_eval_bps || carrier_stream_cap) {
+                    let not_shrunk = total_bps >= (tr.last_eval_bps.saturating_mul(95) / 100);
+                    if grew || (carrier_stream_cap && not_shrunk) {
                         let next_cap = (cur_cap + 1).min(MAX_BULK_CAP);
                         link.target_bulk_cap.store(next_cap, Relaxed);
                     }
@@ -559,7 +589,7 @@ impl Autopilot {
                 let kb = track_key(lb);
                 let corr = match (tracks.get(&ka), tracks.get(&kb)) {
                     (Some(ta), Some(tb)) => {
-                        pearson_correlation(&ta.probe_rtt_deltas, &tb.probe_rtt_deltas)
+                        pearson_correlation_aligned(&ta.probe_rtt_deltas, &tb.probe_rtt_deltas)
                     }
                     _ => 0.0,
                 };
@@ -638,6 +668,29 @@ impl Autopilot {
             *g = next_diag;
         }
     }
+}
+
+/// Pearson correlation over probe RTT delta streams aligned by tick timestamp (±1000 ms).
+pub fn pearson_correlation_aligned(a: &VecDeque<(u64, f64)>, b: &VecDeque<(u64, f64)>) -> f64 {
+    let mut xs = VecDeque::with_capacity(a.len().min(b.len()));
+    let mut ys = VecDeque::with_capacity(a.len().min(b.len()));
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() && j < b.len() {
+        let (ta, va) = a[i];
+        let (tb, vb) = b[j];
+        if ta.abs_diff(tb) <= 1_000 {
+            xs.push_back(va);
+            ys.push_back(vb);
+            i += 1;
+            j += 1;
+        } else if ta < tb {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pearson_correlation(&xs, &ys)
 }
 
 /// Pearson correlation over the trailing overlapping window of two RTT series.
@@ -749,7 +802,7 @@ mod tests {
         // Simulate gradual 4G ramp-up from 100 KB/s -> 2.5 MB/s over 16 ticks (4s)
         for i in 1..=16u64 {
             sim.rx_bps.store(i * 150_000, Relaxed);
-            ap.tick(&[sim.clone()], 0.25);
+            ap.tick(std::slice::from_ref(&sim), 0.25);
         }
         assert!(ap.is_ramping_up(10), "gradual climbing cellular speed must be marked ramping_up");
         // Peak bandwidth must NOT have been decayed during ramp-up!
@@ -798,5 +851,33 @@ mod tests {
             "expected shared bottleneck diagnosis, got {:?}",
             ap.diagnosis()
         );
+    }
+
+    #[test]
+    fn clear_adapter_purges_isp_blocks_and_backoff() {
+        let ap = Autopilot::new();
+        let sim1 = mock_link("Sim1", 10);
+        let sim2 = mock_link("Sim2", 11);
+        let target_ip = Ipv4Addr::new(104, 16, 10, 5);
+
+        ap.record_dest_success(&sim2, target_ip);
+        ap.record_dial_failure(&sim1, target_ip, true, false);
+        for last_octet in 10..14u8 {
+            ap.record_dial_failure(&sim1, Ipv4Addr::new(198, 51, 100, last_octet), true, false);
+        }
+        assert!(ap.is_dest_blocked_on_adapter(10, target_ip));
+        {
+            let g = ap.tracks.lock().unwrap();
+            assert!(g.get(&track_key(&sim1)).unwrap().backoff_level > 0);
+        }
+
+        ap.clear_adapter(10);
+        assert!(!ap.is_dest_blocked_on_adapter(10, target_ip));
+        {
+            let g = ap.tracks.lock().unwrap();
+            let tr = g.get(&track_key(&sim1)).unwrap();
+            assert_eq!(tr.backoff_level, 0);
+            assert!(tr.distinct_fail_ips.is_empty());
+        }
     }
 }

@@ -3,10 +3,10 @@ use crate::config::QatiConfig;
 use crate::egress::{
     copy_split_counted, create_pinned_udp_socket, dial_tcp_with_racing_reserved, extract_http_host,
     extract_tls_sni, is_public_ipv4, is_routable_ipv4, parse_all_a_responses, AppByteTracker,
-    DialTarget, PinnedDnsResolver,
+    CopyContext, DialParams, DialTarget, PinnedDnsResolver,
 };
 use crate::process::{PolicyRouter, ProcessResolver, RoutePolicy};
-use crate::range_split::{handle_http_with_range_split, parse_splittable_http_get};
+use crate::range_split::{handle_http_with_range_split, parse_splittable_http_get, RangeSplitCtx};
 use crate::scheduler::{ConnGuard, LinkState, Scheduler};
 use crate::telemetry::{LogLevel, TelemetryHub};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, TcpConfig, TcpOptions};
@@ -14,7 +14,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -22,7 +22,7 @@ use tokio::time::timeout;
 
 const TUN_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 252);
 const MTU: u16 = 4096;
-const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -48,21 +48,24 @@ pub fn locate_wintun_dll() -> io::Result<PathBuf> {
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let local = cwd.join("wintun.dll");
-        if local.is_file() {
-            return Ok(local);
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            let local = cwd.join("wintun.dll");
+            if local.is_file() {
+                return Ok(local);
+            }
+            let asset = cwd.join("assets").join("wintun.dll");
+            if asset.is_file() {
+                return Ok(asset);
+            }
         }
-        let asset = cwd.join("assets").join("wintun.dll");
-        if asset.is_file() {
-            return Ok(asset);
+        let manifest_asset = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("wintun.dll");
+        if manifest_asset.is_file() {
+            return Ok(manifest_asset);
         }
-    }
-    let manifest_asset = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("assets")
-        .join("wintun.dll");
-    if manifest_asset.is_file() {
-        return Ok(manifest_asset);
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
@@ -157,39 +160,38 @@ fn cleanup_orphan_qati_routes() -> usize {
     use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         DeleteIpForwardEntry2, FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2,
-        IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
+        IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     // Locate only interface LUIDs belonging to our QatiVPN adapter so third-party VPN routes
     // (WireGuard, OpenVPN, etc.) are never touched.
     let mut qati_luids: Vec<u64> = Vec::new();
-    let mut buf_len: u32 = 32 * 1024;
-    let mut buf = vec![0u8; buf_len as usize];
-    let status = unsafe {
-        let ret = GetAdaptersAddresses(
-            AF_INET as u32,
-            0,
-            std::ptr::null(),
-            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
-            &mut buf_len,
-        );
-        if ret == ERROR_BUFFER_OVERFLOW {
-            buf.resize(buf_len as usize, 0);
+    let mut words: Vec<u64> = vec![0u64; (32 * 1024) / 8];
+    let mut buf_len: u32 = (words.len() * 8) as u32;
+    let mut status = ERROR_BUFFER_OVERFLOW;
+    for _ in 0..5 {
+        status = unsafe {
             GetAdaptersAddresses(
                 AF_INET as u32,
                 0,
                 std::ptr::null(),
-                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                words.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
                 &mut buf_len,
             )
-        } else {
-            ret
+        };
+        if status != ERROR_BUFFER_OVERFLOW {
+            break;
         }
-    };
+        let target = (buf_len as usize)
+            .saturating_add((buf_len as usize) / 4)
+            .saturating_add(4096);
+        words.resize(target.div_ceil(8), 0u64);
+        buf_len = (words.len() * 8) as u32;
+    }
     if status == 0 && buf_len > 0 {
         unsafe {
-            let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            let mut ptr = words.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
             while !ptr.is_null() {
                 let aa = &*ptr;
                 if !aa.FriendlyName.is_null() {
@@ -201,7 +203,10 @@ fn cleanup_orphan_qati_routes() -> usize {
                         aa.FriendlyName,
                         len,
                     ));
-                    if name.eq_ignore_ascii_case(QATI_TUN_NAME) {
+                    if name
+                        .to_ascii_lowercase()
+                        .starts_with(&QATI_TUN_NAME.to_ascii_lowercase())
+                    {
                         qati_luids.push(aa.Luid.Value);
                     }
                 }
@@ -217,28 +222,32 @@ fn cleanup_orphan_qati_routes() -> usize {
     unsafe {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         if GetIpForwardTable2(AF_INET, &mut table) == 0 && !table.is_null() {
-            let rows = std::slice::from_raw_parts(
-                (*table).Table.as_ptr(),
-                (*table).NumEntries as usize,
-            );
-            for row in rows {
-                if !qati_luids.contains(&row.InterfaceLuid.Value) {
-                    continue;
-                }
-                let prefix_len = row.DestinationPrefix.PrefixLength;
-                let dest = Ipv4Addr::from(
-                    row.DestinationPrefix
-                        .Prefix
-                        .Ipv4
-                        .sin_addr
-                        .S_un
-                        .S_addr
-                        .to_ne_bytes(),
-                );
-                let is_qati_split_route = prefix_len == 1
-                    && (dest == Ipv4Addr::new(0, 0, 0, 0) || dest == Ipv4Addr::new(128, 0, 0, 0));
-                if is_qati_split_route && DeleteIpForwardEntry2(row as *const _) == 0 {
-                    removed += 1;
+            let count = std::ptr::addr_of!((*table).NumEntries).read() as usize;
+            if count > 0 {
+                let first = std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>();
+                let rows = std::slice::from_raw_parts(first, count);
+                for row in rows {
+                    if !qati_luids.contains(&row.InterfaceLuid.Value)
+                        || row.DestinationPrefix.Prefix.si_family != AF_INET
+                    {
+                        continue;
+                    }
+                    let prefix_len = row.DestinationPrefix.PrefixLength;
+                    let dest = Ipv4Addr::from(
+                        row.DestinationPrefix
+                            .Prefix
+                            .Ipv4
+                            .sin_addr
+                            .S_un
+                            .S_addr
+                            .to_ne_bytes(),
+                    );
+                    let is_qati_split_route = prefix_len == 1
+                        && (dest == Ipv4Addr::new(0, 0, 0, 0)
+                            || dest == Ipv4Addr::new(128, 0, 0, 0));
+                    if is_qati_split_route && DeleteIpForwardEntry2(row as *const _) == 0 {
+                        removed += 1;
+                    }
                 }
             }
             FreeMibTable(table as *const _);
@@ -325,7 +334,15 @@ impl VpnServer {
             Ok(d) => d,
             Err(e) => {
                 let msg = e.to_string();
-                let mapped = if msg.contains("denied") || msg.contains("Access") || msg.contains("privilege") {
+                let is_access = matches!(
+                    &e,
+                    tun::Error::Io(ioe)
+                        if ioe.raw_os_error() == Some(5)
+                            || ioe.kind() == io::ErrorKind::PermissionDenied
+                ) || msg.contains("denied")
+                    || msg.contains("Access")
+                    || msg.contains("privilege");
+                let mapped = if is_access {
                     io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!("{msg} (Wintun VPN requires Administrator privileges)"),
@@ -407,7 +424,9 @@ impl VpnServer {
             let _ = tx.send(Ok(()));
         }
 
+        let mut flow_tasks: JoinSet<()> = JoinSet::new();
         loop {
+            while flow_tasks.try_join_next().is_some() {}
             tokio::select! {
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
@@ -423,7 +442,7 @@ impl VpnServer {
                             let res = resolver.clone();
                             let dns_c = dns.clone();
                             let tel = telemetry.clone();
-                            tokio::spawn(async move {
+                            flow_tasks.spawn(async move {
                                 handle_vpn_tcp(flow, cfg, sched, res, dns_c, tel).await;
                             });
                         }
@@ -432,7 +451,7 @@ impl VpnServer {
                             let sched = scheduler.clone();
                             let res = resolver.clone();
                             let tel = telemetry.clone();
-                            tokio::spawn(async move {
+                            flow_tasks.spawn(async move {
                                 handle_vpn_udp(flow, cfg, sched, res, tel).await;
                             });
                         }
@@ -445,6 +464,8 @@ impl VpnServer {
                 }
             }
         }
+        flow_tasks.abort_all();
+        while flow_tasks.join_next().await.is_some() {}
 
         Ok(())
     }
@@ -542,12 +563,13 @@ async fn handle_vpn_tcp(
                 break;
             }
             match timeout(step_wait, flow.read(&mut buf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) => {
+                Ok(Ok(0)) => {
                     if initial_buf.is_empty() {
                         return;
                     }
                     break;
                 }
+                Ok(Err(_)) => return,
                 Ok(Ok(n)) => {
                     initial_buf.extend_from_slice(&buf[..n]);
                     if dst_port == 80 && initial_buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -573,13 +595,15 @@ async fn handle_vpn_tcp(
                 flow,
                 http_head,
                 dst,
-                proc_name.clone(),
-                scheduler,
-                dns,
-                telemetry.clone(),
-                race_delay,
-                connect_timeout,
-                experimental,
+                RangeSplitCtx {
+                    proc_name: proc_name.clone(),
+                    scheduler,
+                    dns,
+                    telemetry: telemetry.clone(),
+                    race_delay,
+                    connect_timeout,
+                    experimental,
+                },
             )
             .await
             {
@@ -602,21 +626,34 @@ async fn handle_vpn_tcp(
 
     let (candidates, dial_guard) = scheduler.select_candidates_reserved(policy);
     let reserved_ptr = dial_guard.as_ref().map(|g| g.link().clone());
-    match dial_tcp_with_racing_reserved(
-        &DialTarget::Addr(dst),
-        candidates,
-        &scheduler,
+    let dial_params = DialParams {
         race_delay,
         connect_timeout,
-        sni_host.as_deref(),
-        Some(&dns),
-        experimental.use_parallel_dns_race(),
-        experimental.use_cdn_edge_scoring(),
-        reserved_ptr.as_ref(),
-    )
-    .await
+        sni_host: sni_host.as_deref(),
+        dns: Some(&dns),
+        parallel_dns_race: experimental.use_parallel_dns_race(),
+        cdn_edge_scoring: experimental.use_cdn_edge_scoring(),
+        pre_reserved: reserved_ptr.as_ref(),
+    };
+    let dial_start = Instant::now();
+    match dial_tcp_with_racing_reserved(&DialTarget::Addr(dst), candidates, &scheduler, dial_params).await
     {
         Ok((mut remote, link)) => {
+            if telemetry.is_diag_enabled() {
+                let info = link.current_info();
+                telemetry.record_diag(
+                    "tcp_dial",
+                    serde_json::json!({
+                        "ok": true,
+                        "proc": &proc_name,
+                        "dst": dst.to_string(),
+                        "sni": sni_host.as_deref(),
+                        "adapter": info.friendly_name,
+                        "if_idx": info.if_index,
+                        "dial_ms": dial_start.elapsed().as_millis() as u64,
+                    }),
+                );
+            }
             // Release reservation early if racing picked a different adapter.
             let dial_guard = if dial_guard
                 .as_ref()
@@ -670,6 +707,7 @@ async fn handle_vpn_tcp(
             }
             telemetry.record_policy(policy);
             let adapter_name = link.info.friendly_name.clone();
+            let if_idx = link.info.if_index;
             telemetry.push_flow(
                 proc_name.clone(),
                 dst.to_string(),
@@ -681,18 +719,49 @@ async fn handle_vpn_tcp(
             let tracker = AppByteTracker::new(&telemetry, &proc_name, &adapter_name);
             let (lr, lw) = flow.into_split();
             let (rr, rw) = remote.into_split();
+            let flow_start = Instant::now();
             let res = copy_split_counted(
                 lr,
                 lw,
                 rr,
                 rw,
-                link,
-                dial_guard,
-                Some(tracker),
-                edge_fb,
+                CopyContext {
+                    link,
+                    dial_guard,
+                    app_tracker: Some(tracker),
+                    edge_feedback: edge_fb,
+                    timeouts: crate::egress::CopyTimeouts::default(),
+                },
             )
             .await;
-            let bytes = res.map(|(t, r)| t + r).unwrap_or(0);
+            let (tx_b, rx_b, err_str) = match res {
+                Ok((t, r)) => (t, r, None),
+                Err(e) => {
+                    let es = e.to_string();
+                    telemetry.push_log(
+                        LogLevel::Warn,
+                        format!("TCP stream ended with error ({proc_name} -> {dst}): {es}"),
+                    );
+                    (0, 0, Some(es))
+                }
+            };
+            if telemetry.is_diag_enabled() {
+                telemetry.record_diag(
+                    "tcp_flow_end",
+                    serde_json::json!({
+                        "proc": &proc_name,
+                        "dst": dst.to_string(),
+                        "sni": sni_host.as_deref(),
+                        "adapter": &adapter_name,
+                        "if_idx": if_idx,
+                        "tx": tx_b,
+                        "rx": rx_b,
+                        "dur_ms": flow_start.elapsed().as_millis() as u64,
+                        "err": err_str,
+                    }),
+                );
+            }
+            let bytes = tx_b + rx_b;
             if bytes > 0 {
                 telemetry.push_flow(
                     proc_name,
@@ -705,6 +774,19 @@ async fn handle_vpn_tcp(
             }
         }
         Err(e) => {
+            if telemetry.is_diag_enabled() {
+                telemetry.record_diag(
+                    "tcp_dial",
+                    serde_json::json!({
+                        "ok": false,
+                        "proc": &proc_name,
+                        "dst": dst.to_string(),
+                        "sni": sni_host.as_deref(),
+                        "dial_ms": dial_start.elapsed().as_millis() as u64,
+                        "err": e.to_string(),
+                    }),
+                );
+            }
             telemetry.push_log(
                 LogLevel::Warn,
                 format!("TCP dial failed ({proc_name} -> {dst}): {e}"),
@@ -735,19 +817,27 @@ async fn handle_vpn_udp(
         )
     };
 
-    // Fast-path QUIC/HTTP3 drop in Global mode before touching Win32 UDP tables.
+    // Fast-path QUIC/HTTP3 drop in Global mode before touching Win32 UDP tables (unless sticky).
     if block_quic_udp443
         && dst.port() == 443
         && output_mode == crate::config::OutputMode::VpnGlobal
+        && !sticky_ports.contains(&443)
     {
         return;
     }
 
     let src = flow.local_addr();
-    let proc_info = match src {
+    let mut proc_info = match src {
         SocketAddr::V4(v4) => resolver.lookup_udp(*v4.ip(), v4.port()),
         SocketAddr::V6(_) => None,
     };
+    if proc_info.is_none() {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        proc_info = match src {
+            SocketAddr::V4(v4) => resolver.lookup_udp(*v4.ip(), v4.port()),
+            SocketAddr::V6(_) => None,
+        };
+    }
 
     let policy = PolicyRouter::decide(
         output_mode,
@@ -778,11 +868,9 @@ async fn handle_vpn_udp(
     let mut last_adapter_name = link.info.friendly_name.clone();
 
     if dst.port() == 53 {
-        // Concurrent DNS query dispatch so one slow upstream query never head-of-line blocks
-        // other queries sharing the same local UDP socket.
         let (mut lr, mut lw) = tokio::io::split(flow);
-        let (resp_tx, mut resp_rx) =
-            tokio::sync::mpsc::channel::<(Vec<u8>, Arc<LinkState>, u64)>(32);
+        type DnsTaskResult = Result<(Vec<u8>, Arc<LinkState>, u64), ()>;
+        let mut dns_tasks: JoinSet<DnsTaskResult> = JoinSet::new();
         let mut up_buf = [0u8; 4096];
         let idle = tokio::time::sleep(DNS_IDLE_TIMEOUT);
         tokio::pin!(idle);
@@ -798,48 +886,87 @@ async fn handle_vpn_udp(
                             idle.as_mut().reset(tokio::time::Instant::now() + DNS_IDLE_TIMEOUT);
                             if force_ipv4_dns {
                                 if let Some(empty_aaaa) = synthesize_empty_aaaa_reply(&up_buf[..n]) {
-                                    let _ = lw.write(&empty_aaaa).await;
+                                    let _ = lw.write_all(&empty_aaaa).await;
                                     continue;
                                 }
                             }
-                            let q = up_buf[..n].to_vec();
-                            let cands = cands_arc.clone();
-                            let tx = resp_tx.clone();
-                            tokio::spawn(async move {
-                                if let Some((resp, used_link)) = forward_dns_query_resilient(
-                                    &q,
-                                    dst,
-                                    &cands,
-                                    Duration::from_millis(600),
-                                )
-                                .await
-                                {
-                                    let _ = tx.send((resp, used_link, q.len() as u64)).await;
-                                }
-                            });
+                            if dns_tasks.len() < 32 {
+                                let q = up_buf[..n].to_vec();
+                                let cands = cands_arc.clone();
+                                dns_tasks.spawn(async move {
+                                    let qlen = q.len() as u64;
+                                    forward_dns_query_resilient(&q, dst, &cands, Duration::from_millis(600))
+                                        .await
+                                        .map(|(resp, used)| (resp, used, qlen))
+                                        .ok_or(())
+                                });
+                            }
                         }
                     }
                 }
-                Some((resp, used_link, qlen)) = resp_rx.recv() => {
-                    idle.as_mut().reset(tokio::time::Instant::now() + DNS_IDLE_TIMEOUT);
-                    last_adapter_name = used_link.info.friendly_name.clone();
-                    let r64 = resp.len() as u64;
-                    used_link.add_tx_bytes(qlen);
-                    used_link.add_rx_bytes(r64);
-                    total_bytes += qlen + r64;
-                    if lw.write(&resp).await.is_err() {
-                        break;
+                Some(task_res) = dns_tasks.join_next(), if !dns_tasks.is_empty() => {
+                    match task_res {
+                        Ok(Ok((resp, used_link, qlen))) => {
+                            idle.as_mut().reset(tokio::time::Instant::now() + DNS_IDLE_TIMEOUT);
+                            last_adapter_name = used_link.info.friendly_name.clone();
+                            let r64 = resp.len() as u64;
+                            used_link.add_tx_bytes(qlen);
+                            used_link.add_rx_bytes(r64);
+                            telemetry.record_app_bytes(&proc_name, &last_adapter_name, r64, qlen);
+                            total_bytes += qlen + r64;
+                            if lw.write_all(&resp).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Err(())) => {
+                            if telemetry.is_diag_enabled() {
+                                telemetry.record_diag(
+                                    "dns_fail",
+                                    serde_json::json!({
+                                        "proc": &proc_name,
+                                        "dst": dst.to_string(),
+                                    }),
+                                );
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
             }
         }
+        dns_tasks.abort_all();
     } else {
-        let Ok(wan_sock) = create_pinned_udp_socket(&link.info) else {
+        let udp_start = Instant::now();
+        let mut connected = None;
+        for cand in &candidates {
+            if let Ok(sock) = create_pinned_udp_socket(&cand.info) {
+                if sock.connect(dst).await.is_ok() {
+                    connected = Some((cand.clone(), sock));
+                    break;
+                }
+            }
+        }
+        let Some((link, wan_sock)) = connected else {
+            if telemetry.is_diag_enabled() {
+                telemetry.record_diag(
+                    "udp_flow_end",
+                    serde_json::json!({
+                        "proc": &proc_name,
+                        "dst": dst.to_string(),
+                        "adapter": serde_json::Value::Null,
+                        "bytes": 0,
+                        "dur_ms": udp_start.elapsed().as_millis() as u64,
+                        "err": "UDP socket connect failed across all adapters",
+                    }),
+                );
+            }
+            telemetry.push_log(
+                LogLevel::Warn,
+                format!("UDP socket connect failed across all adapters ({proc_name} -> {dst})"),
+            );
             return;
         };
-        if wan_sock.connect(dst).await.is_err() {
-            return;
-        }
+        last_adapter_name = link.info.friendly_name.clone();
         // Track non-DNS UDP flows (QUIC / HTTP3 / games) so heavy UDP downloads are
         // visible to the scheduler & Auto-Behavioral Engine.
         let udp_guard = ConnGuard::acquire(link.clone());
@@ -849,6 +976,7 @@ async fn handle_vpn_udp(
         let mut down_buf = vec![0u8; 8192];
         let idle = tokio::time::sleep(UDP_IDLE_TIMEOUT);
         tokio::pin!(idle);
+        let mut udp_err: Option<String> = None;
 
         loop {
             tokio::select! {
@@ -858,23 +986,36 @@ async fn handle_vpn_udp(
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             idle.as_mut().reset(tokio::time::Instant::now() + UDP_IDLE_TIMEOUT);
-                            if let Ok(sent) = wan_sock.send(&up_buf[..n]).await {
-                                let s64 = sent as u64;
-                                total_bytes += s64;
-                                link.add_tx_bytes(s64);
-                                app_counter.add_tx(s64);
-                                if total_bytes >= 64 * 1024 {
-                                    udp_guard.mark_bulk();
+                            match wan_sock.send(&up_buf[..n]).await {
+                                Ok(sent) => {
+                                    let s64 = sent as u64;
+                                    total_bytes += s64;
+                                    link.add_tx_bytes(s64);
+                                    app_counter.add_tx(s64);
+                                    if total_bytes >= 64 * 1024 {
+                                        udp_guard.mark_bulk();
+                                    }
                                 }
+                                Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
+                                    let es = e.to_string();
+                                    udp_err = Some(es.clone());
+                                    telemetry.push_log(
+                                        LogLevel::Warn,
+                                        format!("UDP send error ({proc_name} -> {dst}): {es}"),
+                                    );
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
                 }
                 r = wan_sock.recv(&mut down_buf) => {
                     match r {
-                        Ok(0) => break,
                         Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock) => continue,
-                        Err(_) => break,
+                        Err(e) => {
+                            udp_err = Some(e.to_string());
+                            break;
+                        }
                         Ok(n) => {
                             idle.as_mut().reset(tokio::time::Instant::now() + UDP_IDLE_TIMEOUT);
                             if flow.write(&down_buf[..n]).await.is_err() {
@@ -891,6 +1032,20 @@ async fn handle_vpn_udp(
                     }
                 }
             }
+        }
+        let dur_ms = udp_start.elapsed().as_millis() as u64;
+        if telemetry.is_diag_enabled() && (udp_err.is_some() || dur_ms >= 5_000) {
+            telemetry.record_diag(
+                "udp_flow_end",
+                serde_json::json!({
+                    "proc": &proc_name,
+                    "dst": dst.to_string(),
+                    "adapter": &last_adapter_name,
+                    "bytes": total_bytes,
+                    "dur_ms": dur_ms,
+                    "err": udp_err,
+                }),
+            );
         }
     }
 
@@ -995,18 +1150,24 @@ async fn query_udp_dns_once(
     let mut buf = [0u8; 4096];
     let deadline = tokio::time::Instant::now() + wait_dur;
     while let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) {
-        let Ok(Ok((n, _))) = timeout(rem, sock.recv_from(&mut buf)).await else {
+        let Ok(Ok((n, from))) = timeout(rem, sock.recv_from(&mut buf)).await else {
             break;
         };
-        if n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+        if from != target || n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
             continue;
+        }
+        let dns_flags = u16::from_be_bytes([buf[2], buf[3]]);
+        let is_resp = (dns_flags & 0x8000) != 0;
+        let rcode = dns_flags & 0x000F;
+        if !is_resp || matches!(rcode, 1 | 2 | 5) {
+            return None; // Resolver failed/refused/reflected -> fail over to next adapter/resolver
         }
         let resp = buf[..n].to_vec();
         let a_ips = parse_all_a_responses(&resp, txid);
         if !a_ips.is_empty() {
             // Forged DPI sinkhole reply (e.g. 10.10.34.x, 0.0.0.0, 127.0.0.1) arrives fast on
             // Iranian networks; keep listening on this socket until `deadline` for the real reply!
-            if a_ips.iter().all(|ip| is_known_dns_sinkhole(*ip)) {
+            if a_ips.iter().any(|ip| is_known_dns_sinkhole(*ip)) {
                 continue;
             }
             if !allow_private_lan && a_ips.iter().all(|ip| !is_public_ipv4(*ip)) {
@@ -1110,8 +1271,8 @@ pub fn synthesize_empty_aaaa_reply(query: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let flags = u16::from_be_bytes([query[2], query[3]]);
-    if (flags & 0x8000) != 0 {
-        return None; // Not a query
+    if (flags & 0xF800) != 0 {
+        return None; // Not a standard query (QR != 0 or Opcode != 0)
     }
     let qdcount = u16::from_be_bytes([query[4], query[5]]);
     if qdcount != 1 {
@@ -1346,7 +1507,7 @@ mod tests {
         !(sum as u16)
     }
 
-    fn build_tcp_ip_packet(
+    struct TcpTestSpec<'a> {
         src: Ipv4Addr,
         src_port: u16,
         dst: Ipv4Addr,
@@ -1355,8 +1516,21 @@ mod tests {
         ack: u32,
         flags: u8,
         window: u16,
-        options: &[u8],
-    ) -> Vec<u8> {
+        options: &'a [u8],
+    }
+
+    fn build_tcp_ip_packet(spec: TcpTestSpec<'_>) -> Vec<u8> {
+        let TcpTestSpec {
+            src,
+            src_port,
+            dst,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            window,
+            options,
+        } = spec;
         let padded_opt_len = (options.len() + 3) & !3;
         let tcp_hdr_len = 20 + padded_opt_len;
         let total_len = 20 + tcp_hdr_len;
@@ -1449,17 +1623,17 @@ mod tests {
         // SYN with MSS=4056 + WindowScale(8)
         let mss_u16 = (MTU - 40).to_be_bytes();
         let syn_opts = [2u8, 4, mss_u16[0], mss_u16[1], 3, 3, 8, 1];
-        let syn = build_tcp_ip_packet(
-            client_ip,
-            client_port,
-            server_ip,
-            server_port,
-            client_isn,
-            0,
-            0x02,
-            65535,
-            &syn_opts,
-        );
+        let syn = build_tcp_ip_packet(TcpTestSpec {
+            src: client_ip,
+            src_port: client_port,
+            dst: server_ip,
+            dst_port: server_port,
+            seq: client_isn,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+            options: &syn_opts,
+        });
         app_tun.write_all(&syn).await.unwrap();
 
         let IpStackStream::Tcp(mut flow) = stack.accept().await.unwrap() else {
@@ -1473,17 +1647,17 @@ mod tests {
         let server_isn = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
 
         // Complete 3-way handshake with scaled window = 16384 << 8 = 4 MB
-        let ack_hs = build_tcp_ip_packet(
-            client_ip,
-            client_port,
-            server_ip,
-            server_port,
-            client_isn + 1,
-            server_isn + 1,
-            0x10,
-            16384,
-            &[],
-        );
+        let ack_hs = build_tcp_ip_packet(TcpTestSpec {
+            src: client_ip,
+            src_port: client_port,
+            dst: server_ip,
+            dst_port: server_port,
+            seq: client_isn + 1,
+            ack: server_isn + 1,
+            flags: 0x10,
+            window: 16384,
+            options: &[],
+        });
         app_tun.write_all(&ack_hs).await.unwrap();
 
         let payload: Vec<u8> = (0..TOTAL_BYTES).map(|i| ((i * 17) & 0xFF) as u8).collect();
@@ -1513,17 +1687,17 @@ mod tests {
                 recvd += data.len();
             }
             if recvd - last_acked >= 128 * 1024 || recvd == TOTAL_BYTES {
-                let ack_pkt = build_tcp_ip_packet(
-                    client_ip,
-                    client_port,
-                    server_ip,
-                    server_port,
-                    client_isn + 1,
-                    server_isn + 1 + recvd as u32,
-                    0x10,
-                    16384,
-                    &[],
-                );
+                let ack_pkt = build_tcp_ip_packet(TcpTestSpec {
+                    src: client_ip,
+                    src_port: client_port,
+                    dst: server_ip,
+                    dst_port: server_port,
+                    seq: client_isn + 1,
+                    ack: server_isn + 1 + recvd as u32,
+                    flags: 0x10,
+                    window: 16384,
+                    options: &[],
+                });
                 app_tun.write_all(&ack_pkt).await.unwrap();
                 last_acked = recvd;
             }
@@ -1559,17 +1733,17 @@ mod tests {
         let server_port = 443u16;
         let client_isn = 0x2000_0000u32;
 
-        let syn = build_tcp_ip_packet(
-            client_ip,
-            client_port,
-            server_ip,
-            server_port,
-            client_isn,
-            0,
-            0x02,
-            65535,
-            &[3, 3, 8, 1],
-        );
+        let syn = build_tcp_ip_packet(TcpTestSpec {
+            src: client_ip,
+            src_port: client_port,
+            dst: server_ip,
+            dst_port: server_port,
+            seq: client_isn,
+            ack: 0,
+            flags: 0x02,
+            window: 65535,
+            options: &[3, 3, 8, 1],
+        });
         app_tun.write_all(&syn).await.unwrap();
 
         let IpStackStream::Tcp(mut flow) = stack.accept().await.unwrap() else {
@@ -1578,17 +1752,17 @@ mod tests {
         let syn_ack = read_ipv4_packet(&mut app_tun).await.unwrap();
         let server_isn = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
 
-        let ack_hs = build_tcp_ip_packet(
-            client_ip,
-            client_port,
-            server_ip,
-            server_port,
-            client_isn + 1,
-            server_isn + 1,
-            0x10,
-            16384,
-            &[],
-        );
+        let ack_hs = build_tcp_ip_packet(TcpTestSpec {
+            src: client_ip,
+            src_port: client_port,
+            dst: server_ip,
+            dst_port: server_port,
+            seq: client_isn + 1,
+            ack: server_isn + 1,
+            flags: 0x10,
+            window: 16384,
+            options: &[],
+        });
         app_tun.write_all(&ack_hs).await.unwrap();
 
         let payload: Vec<u8> = (0..TOTAL_BYTES).map(|i| ((i * 13) & 0xFF) as u8).collect();

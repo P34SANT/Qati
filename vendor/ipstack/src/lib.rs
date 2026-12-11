@@ -15,6 +15,15 @@ pub(crate) type SessionCollection = AHashMap<NetworkTuple, PacketSender>;
 mod error;
 mod packet;
 mod stream;
+#[cfg(kani)]
+mod kani_proofs;
+
+#[doc(hidden)]
+pub mod qa {
+    pub use crate::packet::{NetworkPacket, SharedPayload};
+    pub use crate::stream::seqnum::SeqNum;
+    pub use crate::stream::tcb::{Tcb, TcbParams, TcpState};
+}
 
 pub use self::error::{IpStackError, Result};
 pub use self::stream::{
@@ -352,6 +361,9 @@ where
                     match res {
                         Ok(0) => break,
                         Ok(n) => {
+                            if n <= offset {
+                                continue;
+                            }
                             if let Err(e) = process_device_read(&buffer[offset..n], &mut sessions, &session_remove_tx, &up_pkt_sender, &config, &accept_sender).await {
                                 let io_err: std::io::Error = e.into();
                                 if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
@@ -406,7 +418,7 @@ async fn process_device_read(
             packet.src_addr().ip(),
             packet.dst_addr().ip(),
             packet.payload.map(|p| p.to_vec()).unwrap_or_default(),
-            &packet.ip,
+            packet.ip_protocol,
             config.mtu,
             up_pkt_sender.clone(),
         ));

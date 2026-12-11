@@ -1,0 +1,69 @@
+name: Qati QA Stack
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-qa:
+    name: Windows Clippy, Nextest & Supply Chain
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-deny,cargo-audit
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check zero allow attributes in crate sources
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path src\*.rs, src\ui\*.rs, vendor\ipstack\src\*.rs, vendor\ipstack\src\stream\*.rs -Pattern "#\[!?allow\("
+          if ($hits) { $hits | Format-Table; throw "Found forbidden #[allow(...)] suppressions" }
+
+      - name: Clippy workspace (GUI + all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy headless (no-default-features)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+
+      - name: Nextest workspace (offline-safe tests)
+        run: cargo nextest run --workspace --profile ci
+
+      - name: cargo-deny check
+        run: cargo deny check
+
+      - name: cargo-audit check
+        run: cargo audit
+
+  miri-and-kani:
+    name: Linux Miri UB Check & Kani Formal Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri,rust-src
+
+      - name: Run Miri on ipstack invariants and stream split
+        run: cargo +nightly miri test -p ipstack --test miri_ipstack
+
+      - name: Run Miri on Qati pure-Rust atomics, guards, and FFI parsers
+        run: cargo +nightly miri test --no-default-features --test miri_soundness
+
+      - name: Install Kani
+        uses: model-checking/kani-github-action@v1
+
+      - name: Verify ipstack formal harnesses with Kani
+        run: cargo kani -p ipstack
+
+      - name: Verify Qati headless formal harnesses with Kani
+        run: cargo kani --no-default-features --lib

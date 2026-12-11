@@ -1,15 +1,23 @@
 use crate::adapter::AdapterInfo;
 use crate::process::RoutePolicy;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::io::{BufWriter, Write as _};
+use std::path::PathBuf;
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
-use std::io::Write as _;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const HISTORY_LEN: usize = 60;
 const MAX_FLOWS: usize = 100;
 const MAX_LOGS: usize = 200;
 const APP_WINDOW_BUCKETS: usize = 12;
+pub const DEFAULT_DIAG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const DIAG_CHANNEL_CAP: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkHealth {
@@ -118,6 +126,10 @@ pub struct TelemetrySnapshot {
     pub app_speeds: Vec<AppSpeedTelemetry>,
     pub recent_flows: Vec<FlowRecord>,
     pub logs: Vec<LogEntry>,
+    pub diag_active: bool,
+    pub diag_log_path: Option<String>,
+    pub diag_bytes_written: u64,
+    pub diag_dropped_events: u64,
 }
 
 impl Default for TelemetrySnapshot {
@@ -143,6 +155,10 @@ impl Default for TelemetrySnapshot {
             app_speeds: Vec::new(),
             recent_flows: Vec::new(),
             logs: Vec::new(),
+            diag_active: false,
+            diag_log_path: None,
+            diag_bytes_written: 0,
+            diag_dropped_events: 0,
         }
     }
 }
@@ -195,6 +211,240 @@ impl Default for AppAccumulator {
 
 const MAX_FILE_LOG_BYTES: usize = 256 * 1024;
 
+#[derive(Debug)]
+enum DiagCmd {
+    Line(String),
+    Flush(SyncSender<()>),
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+struct DiagSender {
+    tx: SyncSender<DiagCmd>,
+    path: PathBuf,
+}
+
+#[derive(Debug, Default)]
+pub struct DiagnosticLogger {
+    enabled: AtomicBool,
+    bytes_written: Arc<AtomicU64>,
+    dropped_events: Arc<AtomicU64>,
+    sender: RwLock<Option<DiagSender>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DiagnosticLogger {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Relaxed)
+    }
+
+    pub fn log_path(&self) -> Option<PathBuf> {
+        self.sender
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.path.clone()))
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Relaxed)
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events.load(Relaxed)
+    }
+
+    pub fn enable_with_limit(&self, dir: PathBuf, max_bytes: u64) -> Option<PathBuf> {
+        let mut w_guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if self.enabled.load(Acquire) {
+            return self.log_path();
+        }
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!("Failed to create diagnostic log dir {}: {e}", dir.display());
+            return None;
+        }
+        let path = dir.join("qati-diag.jsonl");
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("Failed to open diagnostic log {}: {e}", path.display());
+                return None;
+            }
+        };
+        let initial_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        self.bytes_written.store(initial_len, Relaxed);
+        self.dropped_events.store(0, Relaxed);
+
+        let (tx, rx) = mpsc::sync_channel::<DiagCmd>(DIAG_CHANNEL_CAP);
+        let bytes_counter = self.bytes_written.clone();
+        let thread_path = path.clone();
+        let cap = max_bytes.max(256);
+
+        let join = match std::thread::Builder::new()
+            .name("qati-diag-log".into())
+            .spawn(move || {
+                run_diag_writer(rx, thread_path, file, initial_len, cap, bytes_counter);
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("Failed to spawn diagnostic log writer thread: {e}");
+                return None;
+            }
+        };
+
+        if let Ok(mut s_guard) = self.sender.write() {
+            *s_guard = Some(DiagSender {
+                tx,
+                path: path.clone(),
+            });
+        }
+        *w_guard = Some(join);
+        self.enabled.store(true, Release);
+        Some(path)
+    }
+
+    pub fn disable(&self) {
+        self.enabled.store(false, Release);
+        let mut w_guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let sender = self
+            .sender
+            .write()
+            .ok()
+            .and_then(|mut s_guard| s_guard.take());
+        if let Some(s) = sender {
+            let _ = s.tx.try_send(DiagCmd::Stop);
+        }
+        if let Some(join) = w_guard.take() {
+            let _ = join.join();
+        }
+    }
+
+    pub fn flush(&self) {
+        if !self.enabled.load(Acquire) {
+            return;
+        }
+        let tx_opt = self
+            .sender
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.tx.clone()));
+        if let Some(tx) = tx_opt {
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+            if tx.send(DiagCmd::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_millis(500));
+            }
+        }
+    }
+
+    #[inline]
+    pub fn record(&self, event: &'static str, fields: serde_json::Value) {
+        if !self.enabled.load(Relaxed) {
+            return;
+        }
+        self.record_slow(event, fields);
+    }
+
+    fn record_slow(&self, event: &'static str, fields: serde_json::Value) {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "ts_ms".to_string(),
+            serde_json::Value::from(crate::scheduler::now_ms()),
+        );
+        obj.insert("wall".to_string(), serde_json::Value::from(timestamp_hms()));
+        obj.insert("event".to_string(), serde_json::Value::from(event));
+        match fields {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    obj.entry(k).or_insert(v);
+                }
+            }
+            other if !other.is_null() => {
+                obj.insert("data".to_string(), other);
+            }
+            _ => {}
+        }
+        let Ok(line) = serde_json::to_string(&serde_json::Value::Object(obj)) else {
+            return;
+        };
+        if let Ok(guard) = self.sender.read() {
+            if let Some(ref s) = *guard {
+                if let Err(TrySendError::Full(_)) = s.tx.try_send(DiagCmd::Line(line)) {
+                    self.dropped_events.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DiagnosticLogger {
+    fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+fn run_diag_writer(
+    rx: mpsc::Receiver<DiagCmd>,
+    path: PathBuf,
+    initial_file: std::fs::File,
+    mut cur_written: u64,
+    max_bytes: u64,
+    bytes_counter: Arc<AtomicU64>,
+) {
+    let mut writer = Some(BufWriter::new(initial_file));
+    let mut dirty = false;
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(DiagCmd::Line(line)) => {
+                if let Some(ref mut w) = writer {
+                    if w.write_all(line.as_bytes()).is_ok() && w.write_all(b"\n").is_ok() {
+                        cur_written = cur_written.saturating_add(line.len() as u64 + 1);
+                        bytes_counter.store(cur_written, Release);
+                        dirty = true;
+                    }
+                }
+                if cur_written >= max_bytes {
+                    if let Some(mut old_w) = writer.take() {
+                        let _ = old_w.flush();
+                    }
+                    let prev_path = path.with_extension("prev.jsonl");
+                    let _ = std::fs::remove_file(&prev_path);
+                    let _ = std::fs::rename(&path, &prev_path);
+                    if let Ok(fresh) = std::fs::File::create(&path) {
+                        writer = Some(BufWriter::new(fresh));
+                    }
+                    cur_written = 0;
+                    bytes_counter.store(0, Release);
+                    dirty = false;
+                }
+            }
+            Ok(DiagCmd::Flush(ack)) => {
+                if let Some(ref mut w) = writer {
+                    let _ = w.flush();
+                }
+                dirty = false;
+                let _ = ack.send(());
+            }
+            Ok(DiagCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if dirty {
+                    if let Some(ref mut w) = writer {
+                        let _ = w.flush();
+                    }
+                    dirty = false;
+                }
+            }
+        }
+    }
+
+    if let Some(ref mut w) = writer {
+        let _ = w.flush();
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TelemetryHub {
     flows: RwLock<VecDeque<FlowRecord>>,
@@ -205,6 +455,7 @@ pub struct TelemetryHub {
     bypassed_flows: AtomicU64,
     version: AtomicU64,
     log_file: Mutex<Option<(std::fs::File, usize)>>,
+    diag: DiagnosticLogger,
 }
 
 impl TelemetryHub {
@@ -218,7 +469,45 @@ impl TelemetryHub {
             bypassed_flows: AtomicU64::new(0),
             version: AtomicU64::new(1),
             log_file: Mutex::new(None),
+            diag: DiagnosticLogger::default(),
         })
+    }
+
+    #[inline]
+    pub fn is_diag_enabled(&self) -> bool {
+        self.diag.is_enabled()
+    }
+
+    pub fn set_diagnostic_logging(&self, enabled: bool, dir: PathBuf) -> Option<PathBuf> {
+        let out = if enabled {
+            self.diag.enable_with_limit(dir, DEFAULT_DIAG_MAX_BYTES)
+        } else {
+            self.diag.disable();
+            None
+        };
+        self.version.fetch_add(1, Relaxed);
+        out
+    }
+
+    pub fn diag_log_path(&self) -> Option<PathBuf> {
+        self.diag.log_path()
+    }
+
+    pub fn diag_bytes_written(&self) -> u64 {
+        self.diag.bytes_written()
+    }
+
+    pub fn diag_dropped_events(&self) -> u64 {
+        self.diag.dropped_events()
+    }
+
+    pub fn flush_diag(&self) {
+        self.diag.flush();
+    }
+
+    #[inline]
+    pub fn record_diag(&self, event: &'static str, fields: serde_json::Value) {
+        self.diag.record(event, fields);
     }
 
     pub fn enable_file_log(&self, path: std::path::PathBuf) {
@@ -410,6 +699,12 @@ impl TelemetryHub {
                 }
             }
         }
+        if self.diag.is_enabled() {
+            self.diag.record(
+                "log",
+                serde_json::json!({ "level": level.tag(), "msg": &msg }),
+            );
+        }
         self.version.fetch_add(1, Relaxed);
     }
 
@@ -471,13 +766,21 @@ impl TelemetryHub {
             guard.clear();
         }
         if let Ok(mut guard) = self.apps.write() {
-            guard.clear();
+            // Zero active app accumulators in place so existing AppByteTracker Arcs
+            // keep reporting post-reset traffic instead of being orphaned.
+            for acc in guard.values_mut() {
+                acc.counter.total_bytes.store(0, Relaxed);
+                acc.counter.pending_rx.store(0, Relaxed);
+                acc.smoothed_rx_bps = 0;
+                acc.buckets.clear();
+                acc.adapters_seen.clear();
+            }
         }
         self.version.fetch_add(1, Relaxed);
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 pub fn timestamp_hms() -> String {
     #[repr(C)]
     #[derive(Default)]
@@ -502,7 +805,7 @@ pub fn timestamp_hms() -> String {
     format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(miri)))]
 pub fn timestamp_hms() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
@@ -513,6 +816,11 @@ pub fn timestamp_hms() -> String {
     let m = (secs / 60) % 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(miri)]
+pub fn timestamp_hms() -> String {
+    "00:00:00".to_string()
 }
 
 pub fn format_bps(bps: u64) -> String {
@@ -550,5 +858,94 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.0} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let id = TEST_DIR_SEQ.fetch_add(1, Relaxed);
+        std::env::temp_dir().join(format!(
+            "qati_diag_test_{name}_{}_{}",
+            std::process::id(),
+            id
+        ))
+    }
+
+    #[test]
+    fn diag_logger_off_is_noop() {
+        let hub = TelemetryHub::new();
+        assert!(!hub.is_diag_enabled());
+        hub.record_diag("tcp_dial", serde_json::json!({ "ok": true }));
+        assert_eq!(hub.diag_bytes_written(), 0);
+        assert_eq!(hub.diag_dropped_events(), 0);
+        assert!(hub.diag_log_path().is_none());
+    }
+
+    #[test]
+    fn diag_logger_writes_valid_jsonl_and_flushes() {
+        let dir = unique_temp_dir("valid");
+        let hub = TelemetryHub::new();
+        let path = hub
+            .set_diagnostic_logging(true, dir.clone())
+            .expect("enable diag log");
+        assert!(hub.is_diag_enabled());
+        assert_eq!(hub.diag_log_path().as_deref(), Some(path.as_path()));
+
+        hub.record_diag(
+            "tcp_dial",
+            serde_json::json!({ "ok": true, "proc": "steam.exe", "dial_ms": 12 }),
+        );
+        hub.push_log(LogLevel::Info, "hello diag");
+        hub.flush_diag();
+        hub.set_diagnostic_logging(false, dir.clone());
+        assert!(!hub.is_diag_enabled());
+
+        let raw = std::fs::read_to_string(&path).expect("read jsonl");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(lines[0]).expect("valid json 1");
+        assert_eq!(first["event"], "tcp_dial");
+        assert_eq!(first["proc"], "steam.exe");
+        assert!(first["ts_ms"].is_u64());
+        assert!(first["wall"].is_string());
+
+        let second: serde_json::Value = serde_json::from_str(lines[1]).expect("valid json 2");
+        assert_eq!(second["event"], "log");
+        assert_eq!(second["msg"], "hello diag");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diag_logger_rotates_to_prev_jsonl() {
+        let dir = unique_temp_dir("rotate");
+        let logger = DiagnosticLogger::default();
+        let path = logger
+            .enable_with_limit(dir.clone(), 400)
+            .expect("enable limited logger");
+        for i in 0..20 {
+            logger.record(
+                "tick_1s",
+                serde_json::json!({ "seq": i, "payload": "sample_metadata_record_padding_1234567890" }),
+            );
+        }
+        logger.disable();
+
+        let prev_path = path.with_extension("prev.jsonl");
+        assert!(prev_path.is_file(), "expected rotated prev file");
+        assert!(path.is_file(), "expected active log file");
+        for line in std::fs::read_to_string(&prev_path).unwrap().lines() {
+            let _: serde_json::Value = serde_json::from_str(line).expect("valid prev jsonl line");
+        }
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let _: serde_json::Value = serde_json::from_str(line).expect("valid current jsonl line");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

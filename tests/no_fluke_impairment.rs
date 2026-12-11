@@ -8,10 +8,10 @@
 use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig, TcpOptions};
 use qati::adapter::{AdapterInfo, AdapterKind};
 use qati::config::{AdapterPref, ExperimentalConfig, QatiConfig, SchedulerMode};
-use qati::egress::{dial_tcp_with_racing, DialTarget, PinnedDnsResolver};
+use qati::egress::{dial_tcp_with_racing, CopyContext, DialParams, DialTarget, PinnedDnsResolver};
 use qati::process::RoutePolicy;
-use qati::proxy::ProxyServer;
-use qati::range_split::{handle_http_with_range_split, parse_splittable_http_get};
+use qati::proxy::{ProxyCtx, ProxyServer};
+use qati::range_split::{handle_http_with_range_split, parse_splittable_http_get, RangeSplitCtx};
 use qati::scheduler::{now_ms, Scheduler};
 use qati::telemetry::{LinkHealth, TelemetryHub};
 use std::collections::HashMap;
@@ -346,17 +346,15 @@ async fn zero_drawback_single_adapter_parity() {
     let tel = TelemetryHub::new();
     let s_clone = sched.clone();
     tokio::spawn(async move {
-        let _ = ProxyServer::serve_listener(
-            proxy_listener,
-            cfg,
-            s_clone,
+        let ctx = ProxyCtx {
+            config_state: cfg,
+            scheduler: s_clone,
             dns,
-            tel,
-            Duration::from_millis(150),
-            Duration::from_secs(3),
-            &mut rx,
-        )
-        .await;
+            telemetry: tel,
+            race_delay: Duration::from_millis(150),
+            connect_timeout: Duration::from_secs(3),
+        };
+        let _ = ProxyServer::serve_listener(proxy_listener, ctx, &mut rx).await;
     });
 
     let qati_start = Instant::now();
@@ -412,17 +410,15 @@ async fn asymmetric_wifi_plus_ramping_cellular_combines_and_scales() {
     let tel = TelemetryHub::new();
     let s_clone = sched.clone();
     tokio::spawn(async move {
-        let _ = ProxyServer::serve_listener(
-            proxy_listener,
-            cfg,
-            s_clone,
+        let ctx = ProxyCtx {
+            config_state: cfg,
+            scheduler: s_clone,
             dns,
-            tel,
-            Duration::from_millis(150),
-            Duration::from_secs(3),
-            &mut rx,
-        )
-        .await;
+            telemetry: tel,
+            race_delay: Duration::from_millis(150),
+            connect_timeout: Duration::from_secs(3),
+        };
+        let _ = ProxyServer::serve_listener(proxy_listener, ctx, &mut rx).await;
     });
 
     // Run background 250ms metrics + Autopilot tick while downloading.
@@ -525,13 +521,15 @@ async fn http_range_split_survives_mid_download_sim_stall_byte_exact() {
             vpn_side,
             head,
             srv_addr,
-            "steam.exe".into(),
-            sched_c,
-            dns,
-            tel,
-            Duration::from_millis(150),
-            Duration::from_secs(2),
-            exp,
+            RangeSplitCtx {
+                proc_name: "steam.exe".into(),
+                scheduler: sched_c,
+                dns,
+                telemetry: tel,
+                race_delay: Duration::from_millis(150),
+                connect_timeout: Duration::from_secs(2),
+                experimental: exp,
+            },
         )
         .await
         .unwrap();
@@ -574,18 +572,9 @@ async fn destination_filter_storm_causes_zero_adapter_cooldown() {
     let dns = PinnedDnsResolver::new();
     for addr in dead_addrs {
         let cands = sched.select_candidates(RoutePolicy::Combine);
-        let res = dial_tcp_with_racing(
-            &DialTarget::Addr(addr),
-            cands,
-            &sched,
-            Duration::from_millis(60),
-            Duration::from_millis(400),
-            None,
-            Some(&dns),
-            false,
-            false,
-        )
-        .await;
+        let mut params = DialParams::new(Duration::from_millis(60), Duration::from_millis(400));
+        params.dns = Some(&dns);
+        let res = dial_tcp_with_racing(&DialTarget::Addr(addr), cands, &sched, params).await;
         assert!(res.is_err());
     }
 
@@ -952,7 +941,7 @@ async fn copy_split_propagates_remote_error_without_hanging() {
     // Give `up_fut` a tiny head start to deliver the 16 KB upload before RST kills the select.
     let res = tokio::time::timeout(
         Duration::from_secs(2),
-        copy_split_counted(lr, lw, rr, remote_rw, link, None, None, None),
+        copy_split_counted(lr, lw, rr, remote_rw, CopyContext::new(link)),
     )
     .await
     .expect("copy_split_counted hung after remote RST!");
@@ -1017,13 +1006,15 @@ async fn range_split_rejects_200_ok_corruption_and_never_deadlocks_on_worker_fai
             client_side,
             head,
             srv_addr,
-            "test.exe".into(),
-            sched,
-            PinnedDnsResolver::new(),
-            TelemetryHub::new(),
-            Duration::from_millis(80),
-            Duration::from_secs(2),
-            ExperimentalConfig::default(),
+            RangeSplitCtx {
+                proc_name: "test.exe".into(),
+                scheduler: sched,
+                dns: PinnedDnsResolver::new(),
+                telemetry: TelemetryHub::new(),
+                race_delay: Duration::from_millis(80),
+                connect_timeout: Duration::from_secs(2),
+                experimental: ExperimentalConfig::default(),
+            },
         ),
     )
     .await

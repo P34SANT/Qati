@@ -12,9 +12,9 @@ fn main() {
         let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
         let has_gui = env::var("CARGO_FEATURE_GUI").is_ok();
 
-        if has_gui {
+        if has_gui && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             let manifest_path = manifest_dir.join("qati.manifest");
-            if manifest_path.exists() && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            if manifest_path.exists() {
                 println!("cargo:rustc-link-arg-bin=qati=/MANIFEST:EMBED");
                 println!("cargo:rustc-link-arg-bin=qati=/MANIFESTUAC:NO");
                 println!(
@@ -27,28 +27,38 @@ fn main() {
         if let Ok(out_dir) = env::var("OUT_DIR") {
             let out_path = PathBuf::from(&out_dir);
 
-            if has_gui {
+            if has_gui && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
                 // Generate multi-resolution Q icon (.ico) and compile Win32 resource (.res) for qati.exe.
                 let ico_bytes = build_multi_res_ico(&[16, 32, 48, 64]);
                 let ico_out = out_path.join("qati.ico");
-                if fs::write(&ico_out, &ico_bytes).is_ok() {
+                if let Err(e) = fs::write(&ico_out, &ico_bytes) {
+                    println!("cargo:warning=Failed to write {}: {e}", ico_out.display());
+                } else {
                     let rc_path = out_path.join("qati.rc");
                     let res_path = out_path.join("qati.res");
-                    let _ = fs::write(&rc_path, "1 ICON \"qati.ico\"\r\n");
-
-                    if let Some(rc_exe) = find_rc_exe() {
-                        let status = Command::new(&rc_exe)
+                    if let Err(e) = fs::write(&rc_path, "1 ICON \"qati.ico\"\r\n") {
+                        println!("cargo:warning=Failed to write {}: {e}", rc_path.display());
+                    } else if let Some(rc_exe) = find_rc_exe() {
+                        match Command::new(&rc_exe)
                             .arg("/nologo")
                             .arg("/fo")
                             .arg(&res_path)
                             .arg(&rc_path)
                             .current_dir(&out_path)
-                            .status();
-                        if let Ok(st) = status {
-                            if st.success() && res_path.exists() {
+                            .status()
+                        {
+                            Ok(st) if st.success() && res_path.exists() => {
                                 println!("cargo:rustc-link-arg-bin=qati={}", res_path.display());
                             }
+                            Ok(st) => {
+                                println!("cargo:warning=rc.exe exited with status {st} compiling icon resource");
+                            }
+                            Err(e) => {
+                                println!("cargo:warning=Failed to run rc.exe ({}): {e}", rc_exe.display());
+                            }
                         }
+                    } else {
+                        println!("cargo:warning=Windows SDK rc.exe not found; skipping executable icon embed");
                     }
                 }
             }
@@ -58,7 +68,13 @@ fn main() {
             if src_dll.exists() {
                 if let Some(profile_dir) = out_path.ancestors().nth(3) {
                     let dst_dll = profile_dir.join("wintun.dll");
-                    let _ = fs::copy(&src_dll, &dst_dll);
+                    if let Err(e) = fs::copy(&src_dll, &dst_dll) {
+                        println!(
+                            "cargo:warning=Failed to copy {} to {}: {e}",
+                            src_dll.display(),
+                            dst_dll.display()
+                        );
+                    }
                 }
             }
         }
@@ -129,7 +145,7 @@ fn encode_ico_dib_entry(size: u32) -> Vec<u8> {
     let rgba = render_q_logo_rgba(size);
     let s = size as usize;
     let xor_bytes = s * s * 4;
-    let and_stride = ((s + 31) / 32) * 4;
+    let and_stride = s.div_ceil(32) * 4;
     let and_bytes = and_stride * s;
 
     let mut out = Vec::with_capacity(40 + xor_bytes + and_bytes);

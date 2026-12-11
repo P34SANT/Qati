@@ -7,7 +7,7 @@ use std::sync::Arc;
 /// and suffix truncation. Eliminates double `Vec<u8>` clones between outbound
 /// `NetworkPacket` and `InflightPacket` retransmission buffers.
 #[derive(Debug, Clone)]
-pub(crate) struct SharedPayload {
+pub struct SharedPayload {
     buf: Arc<[u8]>,
     start: usize,
     end: usize,
@@ -15,48 +15,48 @@ pub(crate) struct SharedPayload {
 
 impl SharedPayload {
     #[inline]
-    pub(crate) fn from_slice(data: &[u8]) -> Self {
+    pub fn from_slice(data: &[u8]) -> Self {
         let buf: Arc<[u8]> = Arc::from(data);
         let len = buf.len();
         Self { buf, start: 0, end: len }
     }
 
     #[inline]
-    pub(crate) fn from_vec(data: Vec<u8>) -> Self {
+    pub fn from_vec(data: Vec<u8>) -> Self {
         let len = data.len();
         let buf: Arc<[u8]> = Arc::from(data);
         Self { buf, start: 0, end: len }
     }
 
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self) -> &[u8] {
         &self.buf[self.start..self.end]
     }
 
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.end.saturating_sub(self.start)
     }
 
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.start >= self.end
     }
 
     #[inline]
-    pub(crate) fn truncate(&mut self, max_len: usize) {
+    pub fn truncate(&mut self, max_len: usize) {
         if self.len() > max_len {
             self.end = self.start + max_len;
         }
     }
 
     #[inline]
-    pub(crate) fn advance(&mut self, n: usize) {
-        self.start = (self.start + n).min(self.end);
+    pub fn advance(&mut self, n: usize) {
+        self.start = self.start.saturating_add(n).min(self.end);
     }
 
     #[inline]
-    pub(crate) fn to_vec(&self) -> Vec<u8> {
+    pub fn to_vec(&self) -> Vec<u8> {
         self.as_slice().to_vec()
     }
 }
@@ -114,6 +114,7 @@ pub(crate) enum TransportHeader {
 #[derive(Debug, Clone)]
 pub struct NetworkPacket {
     pub(crate) ip: IpHeader,
+    pub(crate) ip_protocol: etherparse::IpNumber,
     pub(crate) transport: TransportHeader,
     pub(crate) payload: Option<SharedPayload>,
 }
@@ -123,9 +124,17 @@ impl NetworkPacket {
         let p = SlicedPacket::from_ip(buf).map_err(|_| IpStackError::InvalidPacket)?;
         let ip = p.net.ok_or(IpStackError::InvalidPacket)?;
 
-        let (ip, ip_payload) = match ip {
-            NetSlice::Ipv4(ip) => (IpHeader::Ipv4(ip.header().to_header()), ip.payload().payload),
-            NetSlice::Ipv6(ip) => (IpHeader::Ipv6(ip.header().to_header()), ip.payload().payload),
+        let (ip, ip_protocol, ip_payload) = match ip {
+            NetSlice::Ipv4(ip) => (
+                IpHeader::Ipv4(ip.header().to_header()),
+                ip.payload().ip_number,
+                ip.payload().payload,
+            ),
+            NetSlice::Ipv6(ip) => (
+                IpHeader::Ipv6(ip.header().to_header()),
+                ip.payload().ip_number,
+                ip.payload().payload,
+            ),
             NetSlice::Arp(_) => return Err(IpStackError::UnsupportedTransportProtocol),
         };
         let (transport, payload) = match p.transport {
@@ -139,7 +148,12 @@ impl NetworkPacket {
             Some(SharedPayload::from_slice(payload))
         };
 
-        Ok(NetworkPacket { ip, transport, payload })
+        Ok(NetworkPacket {
+            ip,
+            ip_protocol,
+            transport,
+            payload,
+        })
     }
     pub(crate) fn transport_header(&self) -> &TransportHeader {
         &self.transport
@@ -300,9 +314,7 @@ pub fn tcp_header_flags(inner: &TcpHeader) -> u8 {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use criterion::Criterion;
     use rand::random;
-    use std::time::Duration;
 
     fn create_raw_packet(mtu: usize) -> Vec<u8> {
         let builder = etherparse::PacketBuilder::ipv4(random(), random(), random())
@@ -321,63 +333,27 @@ pub mod tests {
         buf
     }
 
-    fn create_packet(mtu: usize) -> NetworkPacket {
-        let packet = create_raw_packet(mtu);
-        NetworkPacket::parse(packet.as_slice()).unwrap()
-    }
-
-    fn benchmarks(c: &mut Criterion) {
-        for mtu in [64, 1500, 4096, 16384, 65515] {
-            let buf = create_raw_packet(mtu);
-            c.bench_function(format!("decode_mtu_{mtu}").as_str(), |b| {
-                b.iter(|| {
-                    let packet = std::hint::black_box(&buf[..]);
-                    let _packet = NetworkPacket::parse(packet).unwrap();
-                })
-            });
-        }
-
-        for mtu in [64, 1500, 4096, 16384, 65515] {
-            let packet = create_packet(mtu);
-            c.bench_function(format!("encode_mtu_{mtu}").as_str(), |b| {
-                b.iter(|| {
-                    let packet = std::hint::black_box(&packet);
-                    let _packet = packet.to_bytes();
-                })
-            });
-        }
+    #[test]
+    fn shared_payload_advance_saturates_without_overflow() {
+        let mut p = SharedPayload::from_slice(&[1, 2, 3, 4]);
+        p.advance(usize::MAX);
+        assert!(p.is_empty());
+        assert_eq!(p.len(), 0);
+        assert_eq!(p.as_slice(), &[]);
     }
 
     #[test]
-    fn bench() {
-        // `cargo test --profile bench -j1 -- --nocapture bench -- <benchmark_filter>
-        // This workaround allows benchmarking private interfaces with `criterion` in stable rust.
-        let args: Vec<String> = std::env::args().collect();
-        let filter = args
-            .windows(3)
-            .filter(|p| p.len() >= 2 && p[0].ends_with("bench") && p[1] == "--")
-            .map(|s| s.get(2).unwrap_or(&"".to_string()).clone())
-            .next();
-        let filter = match filter {
-            Some(f) => f,
-            None => return,
-        };
-        let profile_time = args
-            .windows(2)
-            .filter(|p| p.len() == 2 && p[0] == "--profile-time")
-            .map(|s| s[1].as_str())
-            .next();
-
-        let mut c = Criterion::default()
-            .with_output_color(true)
-            .without_plots()
-            .with_filter(filter)
-            .warm_up_time(Duration::from_secs_f32(0.5))
-            .measurement_time(Duration::from_secs_f32(0.5))
-            .profile_time(profile_time.map(|s| Duration::from_secs_f32(s.parse().unwrap())));
-
-        benchmarks(&mut c);
-
-        Criterion::default().final_summary();
+    fn parse_and_serialize_roundtrip() {
+        for mtu in [64, 1500, 4096] {
+            let raw = create_raw_packet(mtu);
+            let parsed = NetworkPacket::parse(&raw).unwrap();
+            let serialized = parsed.to_bytes().unwrap();
+            let reparsed = NetworkPacket::parse(&serialized).unwrap();
+            assert_eq!(parsed.network_tuple(), reparsed.network_tuple());
+            assert_eq!(
+                parsed.payload.as_ref().map(|p| p.as_slice()),
+                reparsed.payload.as_ref().map(|p| p.as_slice()),
+            );
+        }
     }
 }

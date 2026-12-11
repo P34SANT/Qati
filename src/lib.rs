@@ -16,7 +16,10 @@ pub mod telemetry;
 pub mod tray;
 #[cfg(feature = "gui")]
 pub mod ui;
+pub mod updater;
 pub mod vpn;
+#[cfg(kani)]
+mod kani_proofs;
 
 pub use adapter::{AdapterInfo, AdapterKind};
 pub use api::{ConnectedReadHalf, ConnectedStream, ConnectedWriteHalf, QatiEngine, QatiEngineBuilder};

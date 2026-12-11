@@ -1,0 +1,58 @@
+default_job = "clippy"
+env.CARGO_TERM_COLOR = "always"
+
+[jobs.clippy]
+command = [
+    "cargo", "clippy", "--workspace", "--all-targets",
+    "--", "-D", "warnings",
+]
+need_stdout = false
+
+[jobs.clippy-no-gui]
+command = [
+    "cargo", "clippy", "--no-default-features", "--all-targets",
+    "--", "-D", "warnings",
+]
+need_stdout = false
+
+[jobs.nextest]
+command = [
+    "cargo", "nextest", "run", "--workspace",
+]
+need_stdout = false
+
+[jobs.miri]
+command = [
+    "cargo", "+nightly", "miri", "test",
+    "-p", "ipstack", "--test", "miri_ipstack",
+]
+need_stdout = false
+
+[jobs.deny]
+command = [
+    "cargo", "deny", "check",
+]
+need_stdout = false
+
+[jobs.audit]
+command = [
+    "cargo", "audit",
+]
+need_stdout = false
+
+[jobs.mutants]
+command = [
+    "cargo", "mutants", "--in-place=false",
+    "-f", "vendor/ipstack/src/stream/seqnum.rs",
+    "-f", "src/config.rs",
+]
+need_stdout = false
+
+[keybindings]
+c = "job:clippy"
+h = "job:clippy-no-gui"
+t = "job:nextest"
+m = "job:miri"
+d = "job:deny"
+a = "job:audit"
+u = "job:mutants"

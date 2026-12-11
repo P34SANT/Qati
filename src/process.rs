@@ -57,6 +57,22 @@ struct TcpTableCache {
 
 #[cfg(windows)]
 impl TcpTableCache {
+    fn find_exact_active(&self, local_ip: Ipv4Addr, local_port: u16, remote_ip: Ipv4Addr, remote_port: u16) -> Option<u32> {
+        let entries = self.by_local_port.get(&local_port)?;
+        let is_active = |st: u32| !matches!(st, 1 | 2 | 11);
+        for e in entries {
+            if e.local_ip == local_ip
+                && e.remote_ip == remote_ip
+                && e.remote_port == remote_port
+                && is_active(e.state)
+                && e.pid != 0
+            {
+                return Some(e.pid);
+            }
+        }
+        None
+    }
+
     fn find(&self, local_ip: Ipv4Addr, local_port: u16, remote_ip: Ipv4Addr, remote_port: u16) -> Option<u32> {
         let entries = self.by_local_port.get(&local_port)?;
         // MIB_TCP_STATE: 1=CLOSED, 2=LISTEN, 3=SYN_SENT, 4=SYN_RCVD, 5=ESTAB, 11=TIME_WAIT
@@ -88,7 +104,7 @@ impl TcpTableCache {
             {
                 remote_match = Some(e.pid);
             }
-            if e.local_ip.is_unspecified() && unspec_match.is_none() && e.pid != 0 {
+            if e.local_ip.is_unspecified() && is_active(e.state) && unspec_match.is_none() && e.pid != 0 {
                 unspec_match = Some(e.pid);
             }
         }
@@ -173,33 +189,37 @@ impl ProcessResolver {
         remote_port: u16,
     ) -> Option<ProcessInfo> {
         const TABLE_TTL: Duration = Duration::from_millis(45);
-        // Fast path: check cached kernel TCP table.
-        if let Ok(guard) = self.tcp_table.read() {
-            if let Some(ref tbl) = *guard {
-                if tbl.refreshed_at.elapsed() < TABLE_TTL {
-                    if let Some(pid) = tbl.find(local_ip, local_port, remote_ip, remote_port) {
-                        return self.resolve_pid(pid);
-                    }
-                }
-            }
+        // Fast path: only trust exact active 4-tuple from cached table so recycled ports don't misattribute.
+        if let Some(pid) = self
+            .tcp_table
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|tbl| tbl.refreshed_at.elapsed() < TABLE_TTL)
+            .and_then(|tbl| tbl.find_exact_active(local_ip, local_port, remote_ip, remote_port))
+        {
+            return self.resolve_pid(pid);
         }
 
-        // Single-flight refresh so a 32-connection burst triggers 1 kernel dump instead of 64.
-        let _sf = self.tcp_refresh_lock.lock().ok();
-        if let Ok(guard) = self.tcp_table.read() {
-            if let Some(ref tbl) = *guard {
-                if tbl.refreshed_at.elapsed() < Duration::from_millis(12) {
-                    if let Some(pid) = tbl.find(local_ip, local_port, remote_ip, remote_port) {
-                        return self.resolve_pid(pid);
-                    }
-                }
+        let pid = {
+            let _sf = self.tcp_refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pid) = self
+                .tcp_table
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|tbl| tbl.refreshed_at.elapsed() < Duration::from_millis(12))
+                .and_then(|tbl| tbl.find(local_ip, local_port, remote_ip, remote_port))
+            {
+                Some(pid)
+            } else if let Some(fresh) = snapshot_tcp_table() {
+                let p = fresh.find(local_ip, local_port, remote_ip, remote_port);
+                *self.tcp_table.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+                p
+            } else {
+                None
             }
-        }
-        let fresh = snapshot_tcp_table();
-        let pid = fresh.find(local_ip, local_port, remote_ip, remote_port);
-        if let Ok(mut guard) = self.tcp_table.write() {
-            *guard = Some(fresh);
-        }
+        };
         pid.and_then(|p| self.resolve_pid(p))
     }
 
@@ -217,30 +237,35 @@ impl ProcessResolver {
     #[cfg(windows)]
     pub fn lookup_udp(&self, local_ip: Ipv4Addr, local_port: u16) -> Option<ProcessInfo> {
         const TABLE_TTL: Duration = Duration::from_millis(45);
-        if let Ok(guard) = self.udp_table.read() {
-            if let Some(ref tbl) = *guard {
-                if tbl.refreshed_at.elapsed() < TABLE_TTL {
-                    if let Some(pid) = tbl.find(local_ip, local_port) {
-                        return self.resolve_pid(pid);
-                    }
-                }
+        if let Some(pid) = self
+            .udp_table
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|tbl| tbl.refreshed_at.elapsed() < TABLE_TTL)
+            .and_then(|tbl| tbl.find(local_ip, local_port))
+        {
+            return self.resolve_pid(pid);
+        }
+        let pid = {
+            let _sf = self.udp_refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pid) = self
+                .udp_table
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|tbl| tbl.refreshed_at.elapsed() < Duration::from_millis(12))
+                .and_then(|tbl| tbl.find(local_ip, local_port))
+            {
+                Some(pid)
+            } else if let Some(fresh) = snapshot_udp_table() {
+                let p = fresh.find(local_ip, local_port);
+                *self.udp_table.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+                p
+            } else {
+                None
             }
-        }
-        let _sf = self.udp_refresh_lock.lock().ok();
-        if let Ok(guard) = self.udp_table.read() {
-            if let Some(ref tbl) = *guard {
-                if tbl.refreshed_at.elapsed() < Duration::from_millis(12) {
-                    if let Some(pid) = tbl.find(local_ip, local_port) {
-                        return self.resolve_pid(pid);
-                    }
-                }
-            }
-        }
-        let fresh = snapshot_udp_table();
-        let pid = fresh.find(local_ip, local_port);
-        if let Ok(mut guard) = self.udp_table.write() {
-            *guard = Some(fresh);
-        }
+        };
         pid.and_then(|p| self.resolve_pid(p))
     }
 
@@ -284,13 +309,6 @@ impl ProcessResolver {
 }
 
 #[cfg(windows)]
-#[allow(dead_code)]
-fn ipv4_to_mapped_v6(ip: Ipv4Addr) -> [u8; 16] {
-    let o = ip.octets();
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, o[0], o[1], o[2], o[3]]
-}
-
-#[cfg(windows)]
 fn mapped_v6_to_ipv4(bytes: &[u8; 16]) -> Option<Ipv4Addr> {
     if bytes == &[0u8; 16] {
         return Some(Ipv4Addr::UNSPECIFIED);
@@ -302,357 +320,200 @@ fn mapped_v6_to_ipv4(bytes: &[u8; 16]) -> Option<Ipv4Addr> {
 }
 
 #[cfg(windows)]
-fn snapshot_tcp_table() -> TcpTableCache {
+unsafe fn read_mib_entries<Row: Copy>(
+    words: &[u64],
+    valid_bytes: usize,
+    table_offset: usize,
+) -> Option<&[Row]> {
+    if std::mem::align_of::<Row>() > std::mem::align_of::<u64>()
+        || !table_offset.is_multiple_of(std::mem::align_of::<Row>())
+    {
+        return None;
+    }
+    let avail = valid_bytes.min(std::mem::size_of_val(words));
+    if avail < std::mem::size_of::<u32>() {
+        return None;
+    }
+    let base = words.as_ptr() as *const u8;
+    let count = std::ptr::read(base.cast::<u32>()) as usize;
+    let rows_bytes = avail.saturating_sub(table_offset);
+    let max_rows = rows_bytes / std::mem::size_of::<Row>();
+    let n = count.min(max_rows);
+    if n == 0 {
+        return Some(&[]);
+    }
+    let row_ptr = base.add(table_offset).cast::<Row>();
+    Some(std::slice::from_raw_parts(row_ptr, n))
+}
+
+#[cfg(windows)]
+fn query_mib_table_loop(
+    initial_bytes: usize,
+    mut query: impl FnMut(*mut u8, &mut u32) -> u32,
+) -> Option<(Vec<u64>, usize)> {
     use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
-    };
+    let mut words = vec![0u64; initial_bytes.div_ceil(8)];
+    let mut size: u32 = (words.len() * 8) as u32;
+    for _ in 0..5 {
+        let ret = query(words.as_mut_ptr() as *mut u8, &mut size);
+        if ret == 0 {
+            return Some((words, size as usize));
+        }
+        if ret != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        let target = (size as usize)
+            .saturating_add((size as usize) / 4)
+            .saturating_add(4096);
+        words.resize(target.div_ceil(8), 0u64);
+        size = (words.len() * 8) as u32;
+    }
+    None
+}
+
+/// Pure aligned-buffer parser for IPv4 `MIB_TCPTABLE_OWNER_PID` (safe under Miri without Win32 calls).
+#[cfg(windows)]
+pub fn parse_tcp4_table_words(words: &[u64], valid_bytes: usize) -> Vec<(u16, Ipv4Addr, Ipv4Addr, u16, u32, u32)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID};
+    let table_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+    let rows = unsafe { read_mib_entries::<MIB_TCPROW_OWNER_PID>(words, valid_bytes, table_offset) }
+        .unwrap_or(&[]);
+    rows.iter()
+        .map(|row| {
+            (
+                u16::from_be(row.dwLocalPort as u16),
+                Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()),
+                Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()),
+                u16::from_be(row.dwRemotePort as u16),
+                row.dwState,
+                row.dwOwningPid,
+            )
+        })
+        .collect()
+}
+
+/// Pure aligned-buffer parser for IPv6-mapped `MIB_TCP6TABLE_OWNER_PID`.
+#[cfg(windows)]
+pub fn parse_tcp6_table_words(words: &[u64], valid_bytes: usize) -> Vec<(u16, Ipv4Addr, Ipv4Addr, u16, u32, u32)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID};
+    let table_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+    let rows = unsafe { read_mib_entries::<MIB_TCP6ROW_OWNER_PID>(words, valid_bytes, table_offset) }
+        .unwrap_or(&[]);
+    rows.iter()
+        .filter_map(|row| {
+            let lip = mapped_v6_to_ipv4(&row.ucLocalAddr)?;
+            let rip = mapped_v6_to_ipv4(&row.ucRemoteAddr).unwrap_or(Ipv4Addr::UNSPECIFIED);
+            Some((
+                u16::from_be(row.dwLocalPort as u16),
+                lip,
+                rip,
+                u16::from_be(row.dwRemotePort as u16),
+                row.dwState,
+                row.dwOwningPid,
+            ))
+        })
+        .collect()
+}
+
+/// Pure aligned-buffer parser for IPv4 `MIB_UDPTABLE_OWNER_PID`.
+#[cfg(windows)]
+pub fn parse_udp4_table_words(words: &[u64], valid_bytes: usize) -> Vec<(u16, Ipv4Addr, u32)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID};
+    let table_offset = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+    let rows = unsafe { read_mib_entries::<MIB_UDPROW_OWNER_PID>(words, valid_bytes, table_offset) }
+        .unwrap_or(&[]);
+    rows.iter()
+        .map(|row| {
+            (
+                u16::from_be(row.dwLocalPort as u16),
+                Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()),
+                row.dwOwningPid,
+            )
+        })
+        .collect()
+}
+
+/// Pure aligned-buffer parser for IPv6-mapped `MIB_UDP6TABLE_OWNER_PID`.
+#[cfg(windows)]
+pub fn parse_udp6_table_words(words: &[u64], valid_bytes: usize) -> Vec<(u16, Ipv4Addr, u32)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID};
+    let table_offset = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+    let rows = unsafe { read_mib_entries::<MIB_UDP6ROW_OWNER_PID>(words, valid_bytes, table_offset) }
+        .unwrap_or(&[]);
+    rows.iter()
+        .filter_map(|row| {
+            let ip = mapped_v6_to_ipv4(&row.ucLocalAddr)?;
+            Some((u16::from_be(row.dwLocalPort as u16), ip, row.dwOwningPid))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn snapshot_tcp_table() -> Option<TcpTableCache> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
     let mut by_local_port: HashMap<u16, Vec<TcpEntry>> = HashMap::with_capacity(128);
 
-    // 1. IPv4 TCP table
-    {
-        let mut size: u32 = 32 * 1024;
-        let mut buf = vec![0u8; size as usize];
-        let mut ret = unsafe {
-            GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut _,
-                &mut size,
-                0,
-                AF_INET as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            )
-        };
-        if ret == ERROR_INSUFFICIENT_BUFFER {
-            buf.resize(size as usize, 0);
-            ret = unsafe {
-                GetExtendedTcpTable(
-                    buf.as_mut_ptr() as *mut _,
-                    &mut size,
-                    0,
-                    AF_INET as u32,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                )
-            };
-        }
-        if ret == 0 && size >= std::mem::size_of::<u32>() as u32 {
-            let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-            let count = table.dwNumEntries as usize;
-            let max_rows = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
-                / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
-            let rows =
-                unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
-            for row in rows {
-                let lport = u16::from_be(row.dwLocalPort as u16);
-                let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
-                let rip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
-                let rport = u16::from_be(row.dwRemotePort as u16);
-                by_local_port.entry(lport).or_default().push(TcpEntry {
-                    local_ip: lip,
-                    remote_ip: rip,
-                    remote_port: rport,
-                    state: row.dwState,
-                    pid: row.dwOwningPid,
-                });
-            }
+    let (w4, n4) = query_mib_table_loop(32 * 1024, |ptr, sz| unsafe {
+        GetExtendedTcpTable(ptr as *mut _, sz, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+    })?;
+    for (lport, local_ip, remote_ip, remote_port, state, pid) in parse_tcp4_table_words(&w4, n4) {
+        by_local_port.entry(lport).or_default().push(TcpEntry {
+            local_ip,
+            remote_ip,
+            remote_port,
+            state,
+            pid,
+        });
+    }
+
+    if let Some((w6, n6)) = query_mib_table_loop(32 * 1024, |ptr, sz| unsafe {
+        GetExtendedTcpTable(ptr as *mut _, sz, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+    }) {
+        for (lport, local_ip, remote_ip, remote_port, state, pid) in parse_tcp6_table_words(&w6, n6) {
+            by_local_port.entry(lport).or_default().push(TcpEntry {
+                local_ip,
+                remote_ip,
+                remote_port,
+                state,
+                pid,
+            });
         }
     }
 
-    // 2. IPv6-mapped IPv4 TCP table
-    {
-        let mut size: u32 = 32 * 1024;
-        let mut buf = vec![0u8; size as usize];
-        let mut ret = unsafe {
-            GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut _,
-                &mut size,
-                0,
-                AF_INET6 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            )
-        };
-        if ret == ERROR_INSUFFICIENT_BUFFER {
-            buf.resize(size as usize, 0);
-            ret = unsafe {
-                GetExtendedTcpTable(
-                    buf.as_mut_ptr() as *mut _,
-                    &mut size,
-                    0,
-                    AF_INET6 as u32,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                )
-            };
-        }
-        if ret == 0 && size >= std::mem::size_of::<u32>() as u32 {
-            let table = unsafe { &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID) };
-            let count = table.dwNumEntries as usize;
-            let max_rows = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
-                / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-            let rows =
-                unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
-            for row in rows {
-                if let Some(lip) = mapped_v6_to_ipv4(&row.ucLocalAddr) {
-                    let lport = u16::from_be(row.dwLocalPort as u16);
-                    let rip = mapped_v6_to_ipv4(&row.ucRemoteAddr)
-                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    let rport = u16::from_be(row.dwRemotePort as u16);
-                    by_local_port.entry(lport).or_default().push(TcpEntry {
-                        local_ip: lip,
-                        remote_ip: rip,
-                        remote_port: rport,
-                        state: row.dwState,
-                        pid: row.dwOwningPid,
-                    });
-                }
-            }
-        }
-    }
-
-    TcpTableCache {
+    Some(TcpTableCache {
         by_local_port,
         refreshed_at: Instant::now(),
-    }
+    })
 }
 
 #[cfg(windows)]
-fn snapshot_udp_table() -> UdpTableCache {
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedUdpTable, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
-        MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
-    };
+fn snapshot_udp_table() -> Option<UdpTableCache> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
     let mut by_local_port: HashMap<u16, Vec<UdpEntry>> = HashMap::with_capacity(64);
 
-    // 1. IPv4 UDP table
-    {
-        let mut size: u32 = 16 * 1024;
-        let mut buf = vec![0u8; size as usize];
-        let mut ret = unsafe {
-            GetExtendedUdpTable(
-                buf.as_mut_ptr() as *mut _,
-                &mut size,
-                0,
-                AF_INET as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-        if ret == ERROR_INSUFFICIENT_BUFFER {
-            buf.resize(size as usize, 0);
-            ret = unsafe {
-                GetExtendedUdpTable(
-                    buf.as_mut_ptr() as *mut _,
-                    &mut size,
-                    0,
-                    AF_INET as u32,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                )
-            };
-        }
-        if ret == 0 && size >= std::mem::size_of::<u32>() as u32 {
-            let table = unsafe { &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
-            let count = table.dwNumEntries as usize;
-            let max_rows = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
-                / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
-            let rows =
-                unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
-            for row in rows {
-                let port = u16::from_be(row.dwLocalPort as u16);
-                let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
-                by_local_port.entry(port).or_default().push(UdpEntry {
-                    local_ip: ip,
-                    pid: row.dwOwningPid,
-                });
-            }
+    let (w4, n4) = query_mib_table_loop(16 * 1024, |ptr, sz| unsafe {
+        GetExtendedUdpTable(ptr as *mut _, sz, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
+    })?;
+    for (port, local_ip, pid) in parse_udp4_table_words(&w4, n4) {
+        by_local_port.entry(port).or_default().push(UdpEntry { local_ip, pid });
+    }
+
+    if let Some((w6, n6)) = query_mib_table_loop(16 * 1024, |ptr, sz| unsafe {
+        GetExtendedUdpTable(ptr as *mut _, sz, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
+    }) {
+        for (port, local_ip, pid) in parse_udp6_table_words(&w6, n6) {
+            by_local_port.entry(port).or_default().push(UdpEntry { local_ip, pid });
         }
     }
 
-    // 2. IPv6-mapped IPv4 UDP table
-    {
-        let mut size: u32 = 16 * 1024;
-        let mut buf = vec![0u8; size as usize];
-        let mut ret = unsafe {
-            GetExtendedUdpTable(
-                buf.as_mut_ptr() as *mut _,
-                &mut size,
-                0,
-                AF_INET6 as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-        if ret == ERROR_INSUFFICIENT_BUFFER {
-            buf.resize(size as usize, 0);
-            ret = unsafe {
-                GetExtendedUdpTable(
-                    buf.as_mut_ptr() as *mut _,
-                    &mut size,
-                    0,
-                    AF_INET6 as u32,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                )
-            };
-        }
-        if ret == 0 && size >= std::mem::size_of::<u32>() as u32 {
-            let table = unsafe { &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID) };
-            let count = table.dwNumEntries as usize;
-            let max_rows = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
-                / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
-            let rows =
-                unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
-            for row in rows {
-                if let Some(ip) = mapped_v6_to_ipv4(&row.ucLocalAddr) {
-                    let port = u16::from_be(row.dwLocalPort as u16);
-                    by_local_port.entry(port).or_default().push(UdpEntry {
-                        local_ip: ip,
-                        pid: row.dwOwningPid,
-                    });
-                }
-            }
-        }
-    }
-
-    UdpTableCache {
+    Some(UdpTableCache {
         by_local_port,
         refreshed_at: Instant::now(),
-    }
-}
-
-#[cfg(windows)]
-#[allow(dead_code)]
-fn lookup_udp_v4(local_ip: Ipv4Addr, local_port: u16) -> Option<u32> {
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedUdpTable, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
-
-    let mut size: u32 = 16 * 1024;
-    let mut buf = vec![0u8; size as usize];
-
-    let mut ret = unsafe {
-        GetExtendedUdpTable(
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-            0,
-            AF_INET as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        )
-    };
-    if ret == ERROR_INSUFFICIENT_BUFFER {
-        buf.resize(size as usize, 0);
-        ret = unsafe {
-            GetExtendedUdpTable(
-                buf.as_mut_ptr() as *mut _,
-                &mut size,
-                0,
-                AF_INET as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-    }
-    if ret != 0 || size < std::mem::size_of::<u32>() as u32 {
-        return None;
-    }
-
-    let table = unsafe { &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
-    let count = table.dwNumEntries as usize;
-    let max_rows = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
-        / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
-    let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
-
-    let mut fallback_pid: Option<u32> = None;
-    for row in rows {
-        let port = u16::from_be(row.dwLocalPort as u16);
-        if port != local_port {
-            continue;
-        }
-        let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
-        if ip == local_ip {
-            return Some(row.dwOwningPid);
-        }
-        if ip.is_unspecified() && fallback_pid.is_none() {
-            fallback_pid = Some(row.dwOwningPid);
-        }
-    }
-
-    fallback_pid
-}
-
-#[cfg(windows)]
-#[allow(dead_code)]
-fn lookup_udp_v6_mapped(local_ip: Ipv4Addr, local_port: u16) -> Option<u32> {
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedUdpTable, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
-        UDP_TABLE_OWNER_PID,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET6;
-
-    let mut size: u32 = 16 * 1024;
-    let mut buf = vec![0u8; size as usize];
-
-    let mut ret = unsafe {
-        GetExtendedUdpTable(
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-            0,
-            AF_INET6 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        )
-    };
-    if ret == ERROR_INSUFFICIENT_BUFFER {
-        buf.resize(size as usize, 0);
-        ret = unsafe {
-            GetExtendedUdpTable(
-                buf.as_mut_ptr() as *mut _,
-                &mut size,
-                0,
-                AF_INET6 as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-    }
-    if ret != 0 || size < std::mem::size_of::<u32>() as u32 {
-        return None;
-    }
-
-    let table = unsafe { &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID) };
-    let count = table.dwNumEntries as usize;
-    let max_rows = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
-        / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
-    let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
-
-    let mapped_local = ipv4_to_mapped_v6(local_ip);
-    let mut fallback_pid: Option<u32> = None;
-    for row in rows {
-        let port = u16::from_be(row.dwLocalPort as u16);
-        if port != local_port {
-            continue;
-        }
-        if row.ucLocalAddr == mapped_local {
-            return Some(row.dwOwningPid);
-        }
-        if row.ucLocalAddr == [0u8; 16] && fallback_pid.is_none() {
-            fallback_pid = Some(row.dwOwningPid);
-        }
-    }
-
-    fallback_pid
+    })
 }
 
 #[cfg(windows)]
