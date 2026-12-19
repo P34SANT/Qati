@@ -395,15 +395,21 @@ fn run_diag_writer(
 ) {
     let mut writer = Some(BufWriter::new(initial_file));
     let mut dirty = false;
+    let mut last_flush = Instant::now();
 
     loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
+        match rx.recv_timeout(Duration::from_millis(750)) {
             Ok(DiagCmd::Line(line)) => {
                 if let Some(ref mut w) = writer {
                     if w.write_all(line.as_bytes()).is_ok() && w.write_all(b"\n").is_ok() {
                         cur_written = cur_written.saturating_add(line.len() as u64 + 1);
                         bytes_counter.store(cur_written, Release);
                         dirty = true;
+                        if cur_written <= 4096 || last_flush.elapsed() >= Duration::from_millis(750) {
+                            let _ = w.flush();
+                            dirty = false;
+                            last_flush = Instant::now();
+                        }
                     }
                 }
                 if cur_written >= max_bytes {
@@ -419,6 +425,7 @@ fn run_diag_writer(
                     cur_written = 0;
                     bytes_counter.store(0, Release);
                     dirty = false;
+                    last_flush = Instant::now();
                 }
             }
             Ok(DiagCmd::Flush(ack)) => {
@@ -426,6 +433,7 @@ fn run_diag_writer(
                     let _ = w.flush();
                 }
                 dirty = false;
+                last_flush = Instant::now();
                 let _ = ack.send(());
             }
             Ok(DiagCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
@@ -435,6 +443,7 @@ fn run_diag_writer(
                         let _ = w.flush();
                     }
                     dirty = false;
+                    last_flush = Instant::now();
                 }
             }
         }
@@ -946,6 +955,35 @@ mod tests {
             let _: serde_json::Value = serde_json::from_str(line).expect("valid current jsonl line");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostic_logger_flushes_under_continuous_stream_without_manual_flush() {
+        let dir = unique_temp_dir("stream_flush");
+        let logger = DiagnosticLogger::default();
+        let path = logger
+            .enable_with_limit(dir.clone(), DEFAULT_DIAG_MAX_BYTES)
+            .expect("enable logger");
+
+        for i in 0..6 {
+            logger.record("tick_1s", serde_json::json!({ "seq": i }));
+            std::thread::sleep(Duration::from_millis(80));
+        }
+
+        // Wait briefly for writer thread to process queued events without calling flush() or disable().
+        std::thread::sleep(Duration::from_millis(120));
+        let raw = std::fs::read_to_string(&path).expect("read live diag file");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert!(
+            !lines.is_empty(),
+            "expected diagnostic log to flush to disk during continuous events"
+        );
+        for line in lines {
+            let _: serde_json::Value = serde_json::from_str(line).expect("valid live jsonl line");
+        }
+
+        logger.disable();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

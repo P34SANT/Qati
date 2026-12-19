@@ -22,6 +22,7 @@ const CHUNK_SIZE: usize = 512 * 1024;
 const TURBO_CHUNK_SIZE: usize = 256 * 1024;
 const MIN_SPLIT_LEN: u64 = 2 * 1024 * 1024;
 const STRAGGLER_READ_TIMEOUT: Duration = Duration::from_secs(4);
+const CHUNK0_READ_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_INFLIGHT_CHUNKS: usize = 12;
 const TURBO_MAX_INFLIGHT_CHUNKS: usize = 20;
 const SLOW_CHUNK_ELAPSED: Duration = Duration::from_millis(2500);
@@ -317,6 +318,98 @@ pub struct RangeSplitCtx {
     pub experimental: ExperimentalConfig,
 }
 
+struct PassthroughCtx<'a> {
+    dns: &'a Arc<PinnedDnsResolver>,
+    telemetry: &'a TelemetryHub,
+    proc_name: &'a str,
+    dst: SocketAddr,
+    host: &'a str,
+    edge0_ip: Option<Ipv4Addr>,
+    resp_buf: &'a [u8],
+    initial_tx: u64,
+    flow_start: Instant,
+}
+
+async fn passthrough_http_stream<S>(
+    mut client: S,
+    remote0: TcpStream,
+    link0: Arc<LinkState>,
+    ctx: PassthroughCtx<'_>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let PassthroughCtx {
+        dns,
+        telemetry,
+        proc_name,
+        dst,
+        host,
+        edge0_ip,
+        resp_buf,
+        initial_tx,
+        flow_start,
+    } = ctx;
+    if !resp_buf.is_empty() {
+        client.write_all(resp_buf).await?;
+    }
+    let info = link0.current_info();
+    let adapter_name = info.friendly_name.clone();
+    let if_idx = info.if_index;
+    telemetry.push_flow(
+        proc_name.to_string(),
+        dst.to_string(),
+        "TCP",
+        "Combine",
+        adapter_name.clone(),
+        resp_buf.len() as u64,
+    );
+    let tracker = AppByteTracker::new(telemetry, proc_name, &adapter_name);
+    let edge_fb = edge0_ip.map(|ip| (dns.clone(), ip));
+    let copy_res = copy_bidirectional_counted(
+        client,
+        remote0,
+        CopyContext {
+            link: link0,
+            dial_guard: None,
+            app_tracker: Some(tracker),
+            edge_feedback: edge_fb,
+            timeouts: crate::egress::CopyTimeouts::default(),
+        },
+    )
+    .await;
+    let (tx_b, rx_b, err_str) = match &copy_res {
+        Ok((t, r)) => (
+            initial_tx.saturating_add(*t),
+            (resp_buf.len() as u64).saturating_add(*r),
+            None,
+        ),
+        Err(e) => (
+            initial_tx,
+            resp_buf.len() as u64,
+            Some(e.to_string()),
+        ),
+    };
+    if telemetry.is_diag_enabled() {
+        telemetry.record_diag(
+            "tcp_flow_end",
+            serde_json::json!({
+                "proc": proc_name,
+                "dst": dst.to_string(),
+                "sni": host,
+                "adapter": adapter_name,
+                "if_idx": if_idx,
+                "tx": tx_b,
+                "rx": rx_b,
+                "dur_ms": flow_start.elapsed().as_millis() as u64,
+                "err": err_str,
+            }),
+        );
+    }
+    let _ = copy_res?;
+    Ok(())
+}
+
 pub async fn handle_http_with_range_split<S>(
     mut client: S,
     head: HttpGetHead,
@@ -345,11 +438,48 @@ where
     dial_params.parallel_dns_race = parallel_dns;
     dial_params.cdn_edge_scoring = edge_scoring;
     dial_params.pre_reserved = reserved0.as_ref();
+    let dial_start = Instant::now();
     let dial_res =
         dial_tcp_with_racing_reserved(&DialTarget::Addr(dst), candidates, &scheduler, dial_params).await;
     drop(dial_guard0);
-    let (mut remote0, link0) = dial_res?;
+    let (mut remote0, link0) = match dial_res {
+        Ok((r, l)) => {
+            if telemetry.is_diag_enabled() {
+                let info = l.current_info();
+                telemetry.record_diag(
+                    "tcp_dial",
+                    serde_json::json!({
+                        "ok": true,
+                        "proc": &proc_name,
+                        "dst": dst.to_string(),
+                        "sni": &head.host,
+                        "adapter": info.friendly_name,
+                        "if_idx": info.if_index,
+                        "dial_ms": dial_start.elapsed().as_millis() as u64,
+                    }),
+                );
+            }
+            (r, l)
+        }
+        Err(e) => {
+            if telemetry.is_diag_enabled() {
+                telemetry.record_diag(
+                    "tcp_dial",
+                    serde_json::json!({
+                        "ok": false,
+                        "proc": &proc_name,
+                        "dst": dst.to_string(),
+                        "sni": &head.host,
+                        "dial_ms": dial_start.elapsed().as_millis() as u64,
+                        "err": e.to_string(),
+                    }),
+                );
+            }
+            return Err(e);
+        }
+    };
 
+    let flow_start = Instant::now();
     let edge0_ip = if edge_scoring {
         match remote0.peer_addr() {
             Ok(SocketAddr::V4(v4)) => Some(*v4.ip()),
@@ -362,47 +492,63 @@ where
     telemetry.record_policy(RoutePolicy::Combine);
     let guard0 = ConnGuard::acquire(link0.clone());
 
+    let req_len = head.raw_request.len() as u64;
     remote0.write_all(&head.raw_request).await?;
-    link0.add_tx_bytes(head.raw_request.len() as u64);
+    link0.add_tx_bytes(req_len);
 
     let mut resp_buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
-    let parsed = loop {
-        let n = timeout(connect_timeout, remote0.read(&mut tmp))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http header timeout"))??;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "upstream closed before response header",
-            ));
+    let parsed_opt = loop {
+        match timeout(connect_timeout, remote0.read(&mut tmp)).await {
+            Ok(Ok(0)) => {
+                drop(guard0);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "upstream closed before response header",
+                ));
+            }
+            Ok(Ok(n)) => {
+                link0.add_rx_bytes(n as u64);
+                telemetry.record_app_bytes(&proc_name, &link0.info.friendly_name, n as u64, 0);
+                resp_buf.extend_from_slice(&tmp[..n]);
+                if let Some(p) = parse_http_resp_head(&resp_buf) {
+                    break Some(p);
+                }
+                if resp_buf.len() > 32 * 1024 {
+                    break None;
+                }
+            }
+            Ok(Err(e)) => {
+                drop(guard0);
+                return Err(e);
+            }
+            Err(_) => {
+                // Slow upstream response header -> fall back cleanly to normal passthrough instead
+                // of dropping the flow with `http header timeout`.
+                break None;
+            }
         }
-        link0.add_rx_bytes(n as u64);
-        telemetry.record_app_bytes(&proc_name, &link0.info.friendly_name, n as u64, 0);
-        resp_buf.extend_from_slice(&tmp[..n]);
-        if let Some(p) = parse_http_resp_head(&resp_buf) {
-            break p;
-        }
-        if resp_buf.len() > 32 * 1024 {
-            // Unusually huge header -> fall back immediately to normal bidirectional copy.
-            client.write_all(&resp_buf).await?;
-            let tracker = AppByteTracker::new(&telemetry, &proc_name, &link0.info.friendly_name);
-            drop(guard0);
-            let edge_fb = edge0_ip.map(|ip| (dns.clone(), ip));
-            let _ = copy_bidirectional_counted(
-                client,
-                remote0,
-                CopyContext {
-                    link: link0,
-                    dial_guard: None,
-                    app_tracker: Some(tracker),
-                    edge_feedback: edge_fb,
-                    timeouts: crate::egress::CopyTimeouts::default(),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
+    };
+
+    let Some(parsed) = parsed_opt else {
+        drop(guard0);
+        return passthrough_http_stream(
+            client,
+            remote0,
+            link0,
+            PassthroughCtx {
+                dns: &dns,
+                telemetry: &telemetry,
+                proc_name: &proc_name,
+                dst,
+                host: &head.host,
+                edge0_ip,
+                resp_buf: &resp_buf,
+                initial_tx: req_len,
+                flow_start,
+            },
+        )
+        .await;
     };
 
     let enabled_adapters = scheduler
@@ -423,32 +569,24 @@ where
             len
         }
         _ => {
-            client.write_all(&resp_buf).await?;
-            let adapter_name = link0.info.friendly_name.clone();
-            telemetry.push_flow(
-                proc_name.clone(),
-                dst.to_string(),
-                "TCP",
-                "Combine",
-                adapter_name.clone(),
-                resp_buf.len() as u64,
-            );
-            let tracker = AppByteTracker::new(&telemetry, &proc_name, &adapter_name);
             drop(guard0);
-            let edge_fb = edge0_ip.map(|ip| (dns.clone(), ip));
-            let _ = copy_bidirectional_counted(
+            return passthrough_http_stream(
                 client,
                 remote0,
-                CopyContext {
-                    link: link0,
-                    dial_guard: None,
-                    app_tracker: Some(tracker),
-                    edge_feedback: edge_fb,
-                    timeouts: crate::egress::CopyTimeouts::default(),
+                link0,
+                PassthroughCtx {
+                    dns: &dns,
+                    telemetry: &telemetry,
+                    proc_name: &proc_name,
+                    dst,
+                    host: &head.host,
+                    edge0_ip,
+                    resp_buf: &resp_buf,
+                    initial_tx: req_len,
+                    flow_start,
                 },
             )
-            .await?;
-            return Ok(());
+            .await;
         }
     };
 
@@ -513,7 +651,7 @@ where
     let mut buf0 = vec![0u8; 64 * 1024];
     while chunk0_sent < chunk0_target {
         let want = ((chunk0_target - chunk0_sent) as usize).min(buf0.len());
-        let n = timeout(STRAGGLER_READ_TIMEOUT, remote0.read(&mut buf0[..want]))
+        let n = timeout(CHUNK0_READ_TIMEOUT, remote0.read(&mut buf0[..want]))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "chunk 0 stalled"))??;
         if n == 0 {
@@ -1711,5 +1849,117 @@ mod tests {
         assert!(stalled_once.load(Relaxed));
         let hdr_end = received.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         assert_eq!(&received[hdr_end..], &payload[..]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_http_header_falls_back_to_passthrough_without_timeout_error() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let body_payload = b"hello-delayed-steam-passthrough".to_vec();
+        let body_clone = body_payload.clone();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf).await;
+            // Delay longer than `connect_timeout` (80ms) before replying.
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_clone.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.write_all(&body_clone).await;
+        });
+
+        let sched = Scheduler::new(SchedulerMode::BbrHeadroom);
+        let mut prefs = HashMap::new();
+        prefs.insert(
+            "Sim1".to_string(),
+            AdapterPref {
+                enabled: true,
+                weight: 5,
+                is_primary: false,
+                data_cap_mb: None,
+            },
+        );
+        sched.sync_adapters(
+            &[AdapterInfo {
+                luid: 1,
+                if_index: 0,
+                friendly_name: "Sim1".into(),
+                description: "Sim1".into(),
+                ipv4: Ipv4Addr::LOCALHOST,
+                gateway: None,
+                dns_servers: Vec::new(),
+                link_speed_mbps: 100,
+                metric: 10,
+                kind: AdapterKind::Cellular,
+            }],
+            &prefs,
+        );
+
+        let diag_dir = std::env::temp_dir().join(format!(
+            "qati_rs_fallback_{}_{}",
+            std::process::id(),
+            crate::scheduler::now_ms()
+        ));
+        let telemetry = TelemetryHub::new();
+        let diag_path = telemetry
+            .set_diagnostic_logging(true, diag_dir.clone())
+            .expect("enable temp diag log");
+        let dns = PinnedDnsResolver::new();
+        let (mut app_side, vpn_side) = tokio::io::duplex(64 * 1024);
+        let raw_get = format!(
+            "GET /slow.bin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            srv_addr.port()
+        );
+        let head = parse_splittable_http_get(raw_get.as_bytes()).unwrap();
+
+        let worker = tokio::spawn(async move {
+            handle_http_with_range_split(
+                vpn_side,
+                head,
+                srv_addr,
+                RangeSplitCtx {
+                    proc_name: "steam.exe".into(),
+                    scheduler: sched,
+                    dns,
+                    telemetry,
+                    race_delay: Duration::from_millis(50),
+                    connect_timeout: Duration::from_millis(80),
+                    experimental: ExperimentalConfig::default(),
+                },
+            )
+            .await
+            .expect("header timeout must fall back to passthrough Ok(())");
+        });
+
+        let mut received = Vec::new();
+        app_side.read_to_end(&mut received).await.unwrap();
+        drop(app_side);
+        tokio::time::timeout(Duration::from_secs(3), worker)
+            .await
+            .expect("worker should finish cleanly once client closes")
+            .unwrap();
+
+        let hdr_end = received.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(&received[hdr_end..], &body_payload[..]);
+
+        // Give writer thread a moment to flush and verify both tcp_dial and tcp_flow_end exist.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let raw_diag = std::fs::read_to_string(&diag_path).expect("read diag jsonl");
+        let events: Vec<&str> = raw_diag.lines().collect();
+        assert!(
+            events.iter().any(|l| l.contains("\"event\":\"tcp_dial\"")),
+            "expected tcp_dial in diag log: {raw_diag}"
+        );
+        assert!(
+            events.iter().any(|l| l.contains("\"event\":\"tcp_flow_end\"")),
+            "expected tcp_flow_end in diag log: {raw_diag}"
+        );
+        let _ = std::fs::remove_dir_all(&diag_dir);
     }
 }

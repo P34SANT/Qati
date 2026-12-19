@@ -228,13 +228,10 @@ impl<Message> canvas::Program<Message> for ThroughputChart<'_> {
             let plot_h = (h - pad_top - pad_bottom).max(10.0);
             let base_y = pad_top + plot_h;
 
-            // Matte obsidian plot backdrop
-            frame.fill_rectangle(
-                Point::new(pad_left, pad_top),
-                Size::new(plot_w, plot_h),
-                color!(0x09090C),
-            );
-
+            // iced_wgpu 0.14 Frame::paste() emits `with_clip` meshes BEFORE the outer frame's
+            // own buffers are flushed into `meshes`, so any shape drawn on the outer frame
+            // would render ON TOP of clipped curves! Keep only Y-axis text on the outer frame
+            // and render the entire plot (backdrop -> grid -> area/lines -> baseline) inside clip.
             let min_scale_bps: f32 = 1024.0 * 1024.0;
             let peak_bps = if self.display_peak_bps.is_finite() {
                 self.display_peak_bps.max(min_scale_bps)
@@ -246,13 +243,6 @@ impl<Message> canvas::Program<Message> for ThroughputChart<'_> {
             for i in 0..=grid_steps {
                 let frac = i as f32 / grid_steps as f32;
                 let y = pad_top + plot_h * (1.0 - frac);
-                let grid_line =
-                    Path::line(Point::new(pad_left, y), Point::new(pad_left + plot_w, y));
-                frame.stroke(
-                    &grid_line,
-                    Stroke::default().with_color(BORDER_GRID).with_width(1.0),
-                );
-
                 let label = format_axis_mbs(peak_bps * frac);
                 frame.fill_text(Text {
                     content: label,
@@ -288,9 +278,31 @@ impl<Message> canvas::Program<Message> for ThroughputChart<'_> {
                 pts
             };
 
-            let plot_rect = Rectangle::new(Point::new(pad_left, pad_top), Size::new(plot_w, plot_h + 1.0));
+            let plot_rect = Rectangle::new(
+                Point::new(pad_left, pad_top - 1.0),
+                Size::new(plot_w, plot_h + 2.0),
+            );
             frame.with_clip(plot_rect, |frame| {
-                // Combined RX filled area + monotone cubic curve (tangents computed once)
+                // 1. Matte obsidian plot backdrop
+                frame.fill_rectangle(
+                    Point::new(pad_left, pad_top),
+                    Size::new(plot_w, plot_h),
+                    color!(0x09090C),
+                );
+
+                // 2. Horizontal grid lines
+                for i in 0..=grid_steps {
+                    let frac = i as f32 / grid_steps as f32;
+                    let y = pad_top + plot_h * (1.0 - frac);
+                    let grid_line =
+                        Path::line(Point::new(pad_left, y), Point::new(pad_left + plot_w, y));
+                    frame.stroke(
+                        &grid_line,
+                        Stroke::default().with_color(BORDER_GRID).with_width(1.0),
+                    );
+                }
+
+                // 3. Combined RX filled area + monotone cubic curve (tangents computed once)
                 if self.total_rx_history.len() >= 2 {
                     let pts = map_points(self.total_rx_history);
                     let (dxs, tangents) = compute_monotone_cubic(&pts);
@@ -312,7 +324,7 @@ impl<Message> canvas::Program<Message> for ThroughputChart<'_> {
                     );
                 }
 
-                // Per-adapter monotone cubic curves with stable name-keyed colors
+                // 4. Per-adapter monotone cubic curves with stable name-keyed colors
                 for (name, values) in self.adapter_series {
                     if values.len() < 2 {
                         continue;
@@ -326,13 +338,14 @@ impl<Message> canvas::Program<Message> for ThroughputChart<'_> {
                     });
                     frame.stroke(&line, Stroke::default().with_color(c).with_width(1.4));
                 }
-            });
 
-            frame.fill_rectangle(
-                Point::new(pad_left, base_y),
-                Size::new(plot_w, 1.0),
-                BORDER_SUBTLE,
-            );
+                // 5. Bottom axis hairline
+                frame.fill_rectangle(
+                    Point::new(pad_left, base_y),
+                    Size::new(plot_w, 1.0),
+                    BORDER_SUBTLE,
+                );
+            });
         });
 
         vec![geom]

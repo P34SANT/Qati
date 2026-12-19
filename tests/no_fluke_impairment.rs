@@ -1528,3 +1528,50 @@ fn autopilot_fast_zero_stall_triggers_before_ewma_decays() {
     );
     println!("[Gate 14] Fast 2.0s raw-delta stall detection verified while 3s EWMA was non-zero");
 }
+
+/// Gate 15: EngineHandle processes Start -> Stop transitions promptly and increments `transition_seq`
+/// without wedging or hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_start_and_stop_transitions_remain_responsive() {
+    let cfg = QatiConfig {
+        output_mode: qati::config::OutputMode::ProxyOnly,
+        proxy_port: 0,
+        set_system_proxy: false,
+        diagnostic_log: false,
+        ..QatiConfig::default()
+    };
+
+    let handle = qati::engine::EngineHandle::spawn_with_options(cfg, false, false);
+    let mut prefs = HashMap::new();
+    prefs.insert("LoopStopTest".into(), AdapterPref::default());
+    handle.scheduler().sync_adapters(
+        &[mk_adapter("LoopStopTest", 0, Ipv4Addr::LOCALHOST, 5)],
+        &prefs,
+    );
+
+    let seq0 = handle.transition_seq();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle.send(qati::engine::EngineCommand::StartReady(tx));
+    let start_res = tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("StartReady timed out")
+        .expect("StartReady channel dropped")
+        .expect("StartReady failed");
+    assert!(start_res.is_some(), "expected bound proxy address");
+    assert!(handle.is_running(), "engine must report running=true after StartReady");
+    let seq1 = handle.transition_seq();
+    assert!(seq1 > seq0, "expected transition_seq to increment on Start");
+
+    handle.send(qati::engine::EngineCommand::Stop);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while handle.is_running() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!handle.is_running(), "engine failed to stop within 2s!");
+    assert!(
+        handle.transition_seq() > seq1,
+        "expected transition_seq to increment on Stop"
+    );
+
+    handle.shutdown_blocking();
+}

@@ -110,7 +110,7 @@ pub struct QatiApp {
     whitelist_input: String,
     process_filter: String,
     running_procs: Vec<RunningProcess>,
-    pending_transition: Option<(bool, Instant)>,
+    pending_transition: Option<(bool, Instant, u64)>,
     window_hidden: bool,
     shutting_down: bool,
     settings_open: bool,
@@ -520,7 +520,11 @@ impl QatiApp {
                             }
                             TrayAction::ToggleEngine => {
                                 let target = !running;
-                                self.pending_transition = Some((target, Instant::now()));
+                                self.pending_transition = Some((
+                                    target,
+                                    Instant::now(),
+                                    self.engine.transition_seq(),
+                                ));
                                 if running {
                                     self.engine.send(EngineCommand::Stop);
                                 } else {
@@ -563,6 +567,7 @@ impl QatiApp {
 
                 self.snapshot = self.engine.snapshot_ui(self.tab == Tab::Activity);
                 if keep_optimistic {
+                    self.snapshot.diag_active = self.config.diagnostic_log;
                     for a in &mut self.snapshot.adapters {
                         if let Some(&(enabled, is_primary, data_cap_mb, health)) =
                             prev_adapters.get(&a.info.friendly_name)
@@ -577,8 +582,11 @@ impl QatiApp {
                     self.config = self.engine.config();
                     self.pending_config_ver = self.engine.config_version();
                 }
-                if let Some((target, started_at)) = self.pending_transition {
-                    if self.snapshot.running == target || started_at.elapsed() > Duration::from_secs(12) {
+                if let Some((target, started_at, start_seq)) = self.pending_transition {
+                    if self.snapshot.running == target
+                        || self.engine.transition_seq() > start_seq
+                        || started_at.elapsed() > Duration::from_secs(12)
+                    {
                         self.pending_transition = None;
                     }
                 }
@@ -665,7 +673,8 @@ impl QatiApp {
                     return Task::none();
                 }
                 let target = !self.snapshot.running;
-                self.pending_transition = Some((target, Instant::now()));
+                self.pending_transition =
+                    Some((target, Instant::now(), self.engine.transition_seq()));
                 if self.snapshot.running {
                     self.engine.send(EngineCommand::Stop);
                 } else {
@@ -1257,7 +1266,7 @@ impl QatiApp {
         let peak_str = format!("Peak {}", format_mbs(self.snapshot.total_peak_rx_bps));
         let tx_str = format_mbs(self.snapshot.total_tx_bps);
 
-        let toggle_btn = if let Some((target, _)) = self.pending_transition {
+        let toggle_btn = if let Some((target, _, _)) = self.pending_transition {
             let lbl = if target { "STARTING..." } else { "STOPPING..." };
             button(text(lbl).font(MONO).size(12))
                 .padding([9, 16])

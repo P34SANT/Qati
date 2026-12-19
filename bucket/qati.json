@@ -1,12 +1,12 @@
 {
-    "version": "1.0.1",
+    "version": "1.1.0",
     "description": "Combine multiple internet connections on Windows (USB-tethered phones, Wi-Fi, Ethernet) into faster downloads via a virtual adapter or local SOCKS5/HTTP proxy.",
     "homepage": "https://github.com/P34SANT/Qati",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/P34SANT/Qati/releases/download/v1.0.1/Qati-v1.0.1-windows-x64.zip",
-            "hash": "e97783750692231d7d9206fc1e587bbc7bc0a10e99589feac56f8f6d10f2635a"
+            "url": "https://github.com/P34SANT/Qati/releases/download/v1.1.0/Qati-v1.1.0-windows-x64.zip",
+            "hash": "98b190d770f1946d340e50e5d006d419aec2ff20c3ff7f3f04af864f845f0de1"
         }
     },
     "bin": "qati.exe",

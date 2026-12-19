@@ -22,7 +22,7 @@ const EDGE_SCORE_TTL: Duration = Duration::from_secs(300);
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(75);
 const BIDI_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const IDLE_BULK_RELEASE: Duration = Duration::from_secs(12);
+const IDLE_BULK_RELEASE: Duration = Duration::from_secs(4);
 const RETIRED_LINK_IDLE_GRACE: Duration = Duration::from_secs(2);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -693,6 +693,7 @@ pub struct DialParams<'a> {
     pub parallel_dns_race: bool,
     pub cdn_edge_scoring: bool,
     pub pre_reserved: Option<&'a Arc<LinkState>>,
+    pub sequential_failover: bool,
 }
 
 impl<'a> DialParams<'a> {
@@ -705,6 +706,7 @@ impl<'a> DialParams<'a> {
             parallel_dns_race: false,
             cdn_edge_scoring: false,
             pre_reserved: None,
+            sequential_failover: false,
         }
     }
 }
@@ -732,6 +734,7 @@ pub async fn dial_tcp_with_racing_reserved(
         parallel_dns_race,
         cdn_edge_scoring,
         pre_reserved,
+        sequential_failover,
     } = params;
     if candidates.is_empty() {
         return Err(io::Error::new(
@@ -818,9 +821,13 @@ pub async fn dial_tcp_with_racing_reserved(
         Some(SocketAddr::V4(v4)) => *v4.ip(),
         _ => Ipv4Addr::UNSPECIFIED,
     };
-    let candidates = scheduler
-        .autopilot()
-        .prioritize_for_destination(candidates, dst_ipv4);
+    let candidates = if sequential_failover {
+        candidates
+    } else {
+        scheduler
+            .autopilot()
+            .prioritize_for_destination(candidates, dst_ipv4)
+    };
 
     let reserved_ptr = pre_reserved.or_else(|| _entry_guard.as_ref().map(|g| g.link()));
 
@@ -920,7 +927,7 @@ pub async fn dial_tcp_with_racing_reserved(
     next_idx += 1;
 
     loop {
-        if next_idx < candidates.len() {
+        if next_idx < candidates.len() && !sequential_failover {
             let stagger = scheduler
                 .autopilot()
                 .recommended_stagger(&candidates[next_idx - 1], race_delay);
@@ -982,9 +989,17 @@ pub async fn dial_tcp_with_racing_reserved(
                     }
                     failed_links.push(link);
                     last_err = Some(err);
+                    if next_idx < candidates.len() {
+                        spawn_one(&mut set, candidates[next_idx].clone());
+                        next_idx += 1;
+                    }
                 }
                 Some(Err(join_err)) => {
                     last_err = Some(io::Error::other(join_err.to_string()));
+                    if next_idx < candidates.len() {
+                        spawn_one(&mut set, candidates[next_idx].clone());
+                        next_idx += 1;
+                    }
                 }
                 None => break,
             }
@@ -1095,6 +1110,8 @@ where
     let last_activity_ms = Arc::new(AtomicU64::new(crate::scheduler::now_ms()));
     let tx_half_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rx_half_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tx_hc_notify = Arc::new(tokio::sync::Notify::new());
+    let rx_hc_notify = Arc::new(tokio::sync::Notify::new());
 
     let tx_link = link.clone();
     let tx_guard = guard.clone();
@@ -1103,6 +1120,7 @@ where
     let tx_bytes_out = tx_total.clone();
     let tx_activity = last_activity_ms.clone();
     let tx_hc = rx_half_closed.clone();
+    let tx_hc_wait = rx_hc_notify.clone();
     let write_stall = timeouts.write_stall;
     let up_fut = async move {
         let mut buf = vec![0u8; INITIAL_COPY_BUF_SIZE];
@@ -1113,7 +1131,10 @@ where
                     Err(_) => break,
                 }
             } else {
-                lr.read(&mut buf).await?
+                tokio::select! {
+                    res = lr.read(&mut buf) => res?,
+                    _ = tx_hc_wait.notified() => continue,
+                }
             };
             if n == 0 {
                 let _ = rw.shutdown().await;
@@ -1148,6 +1169,7 @@ where
     let rx_bytes_out = rx_total.clone();
     let rx_activity = last_activity_ms.clone();
     let rx_hc = tx_half_closed.clone();
+    let rx_hc_wait = tx_hc_notify.clone();
     let down_fut = async move {
         let mut buf = vec![0u8; INITIAL_COPY_BUF_SIZE];
         loop {
@@ -1157,7 +1179,10 @@ where
                     Err(_) => break,
                 }
             } else {
-                rr.read(&mut buf).await?
+                tokio::select! {
+                    res = rr.read(&mut buf) => res?,
+                    _ = rx_hc_wait.notified() => continue,
+                }
             };
             if n == 0 {
                 let _ = lw.shutdown().await;
@@ -1231,6 +1256,7 @@ where
     let io_res: io::Result<()> = tokio::select! {
         res = &mut up_fut => {
             tx_half_closed.store(true, Relaxed);
+            tx_hc_notify.notify_waiters();
             match res {
                 Ok(()) => match (&mut down_fut).await {
                     Ok(()) => Ok(()),
@@ -1246,6 +1272,7 @@ where
         }
         res = &mut down_fut => {
             rx_half_closed.store(true, Relaxed);
+            rx_hc_notify.notify_waiters();
             match res {
                 Ok(()) => match (&mut up_fut).await {
                     Ok(()) => Ok(()),
@@ -1264,7 +1291,18 @@ where
 
     let tx = tx_total.load(Relaxed);
     let rx = rx_total.load(Relaxed);
-    let result = io_res.map(|()| (tx, rx));
+    let result = match io_res {
+        Ok(()) => Ok((tx, rx)),
+        Err(ref e)
+            if e.kind() == io::ErrorKind::TimedOut
+                && tx == 0
+                && rx == 0
+                && e.to_string() != "TCP write stalled" =>
+        {
+            Ok((0, 0))
+        }
+        Err(e) => Err(e),
+    };
 
     let sum = tx + rx;
     let secs = flow_start.elapsed().as_secs_f64();
@@ -1329,7 +1367,7 @@ pub fn conga_probe_target(adapter: &AdapterInfo) -> SocketAddr {
 
 pub async fn probe_adapter_conga(adapter: &AdapterInfo, timeout_dur: Duration) -> Option<u64> {
     let deadline = Instant::now() + timeout_dur;
-    let per_step = (timeout_dur / 2).max(Duration::from_millis(250));
+    let per_step = ((timeout_dur * 2) / 3).max(Duration::from_millis(250));
 
     // 1. Prefer lightweight UDP/53 query to carrier public DNS if present: many mobile carriers
     //    drop TCP/53 while always answering UDP/53 on their own DNS server.
@@ -1426,6 +1464,7 @@ pub fn is_routable_ipv4(ip: IpAddr) -> bool {
                 && o[0] != 0
                 && o[0] < 240
                 && !in_tun_subnet
+                && v4 != Ipv4Addr::new(128, 0, 0, 0)
                 && v4 != crate::adapter::QATI_TUN_ADDR
         }
         IpAddr::V6(_) => false,
@@ -1917,5 +1956,171 @@ mod tests {
         }
         // ip_a's score is older than EDGE_SCORE_TTL (300s), so it should be re-explored first.
         assert_eq!(resolver.pick_best_edge(10, &[ip_a, ip_b]), ip_a);
+    }
+
+    #[test]
+    fn routable_ipv4_rejects_steam_128_0_0_0_and_private_specials() {
+        assert!(!is_routable_ipv4(IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0))));
+        assert!(!is_routable_ipv4(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_routable_ipv4(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[tokio::test]
+    async fn sequential_failover_preserves_primary_order_and_fails_over_on_error() {
+        use crate::adapter::AdapterKind;
+        use crate::config::{AdapterPref, SchedulerMode};
+        use crate::process::RoutePolicy;
+        use tokio::net::TcpListener;
+
+        let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = srv.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let _ = srv.accept().await;
+            }
+        });
+
+        let sched = Scheduler::new(SchedulerMode::BbrHeadroom);
+        let mut prefs = HashMap::new();
+        prefs.insert(
+            "Primary".to_string(),
+            AdapterPref {
+                enabled: true,
+                weight: 5,
+                is_primary: true,
+                data_cap_mb: None,
+            },
+        );
+        prefs.insert(
+            "Secondary".to_string(),
+            AdapterPref {
+                enabled: true,
+                weight: 5,
+                is_primary: false,
+                data_cap_mb: None,
+            },
+        );
+        sched.sync_adapters(
+            &[
+                AdapterInfo {
+                    luid: 1,
+                    if_index: 0,
+                    friendly_name: "Primary".into(),
+                    description: "Primary".into(),
+                    ipv4: Ipv4Addr::LOCALHOST,
+                    gateway: None,
+                    dns_servers: Vec::new(),
+                    link_speed_mbps: 100,
+                    metric: 10,
+                    kind: AdapterKind::Ethernet,
+                },
+                AdapterInfo {
+                    luid: 2,
+                    if_index: 0,
+                    friendly_name: "Secondary".into(),
+                    description: "Secondary".into(),
+                    ipv4: Ipv4Addr::LOCALHOST,
+                    gateway: None,
+                    dns_servers: Vec::new(),
+                    link_speed_mbps: 100,
+                    metric: 20,
+                    kind: AdapterKind::Cellular,
+                },
+            ],
+            &prefs,
+        );
+
+        let candidates = sched.select_candidates(RoutePolicy::BypassPrimary);
+        assert_eq!(candidates[0].info.friendly_name, "Primary");
+
+        // Mark Primary as having prior destination failure so prioritize_for_destination would reorder it.
+        sched
+            .autopilot()
+            .record_dial_failure(&candidates[0], Ipv4Addr::LOCALHOST, true, false);
+        sched
+            .autopilot()
+            .record_dial_failure(&candidates[0], Ipv4Addr::LOCALHOST, true, false);
+
+        let mut params = DialParams::new(Duration::from_millis(5), Duration::from_secs(2));
+        params.sequential_failover = true;
+        let (_stream, chosen) =
+            dial_tcp_with_racing(&DialTarget::Addr(dst), candidates, &sched, params)
+                .await
+                .unwrap();
+        assert_eq!(chosen.info.friendly_name, "Primary");
+
+        // Now place a non-routable/unusable local IP first to verify sequential failover still falls back.
+        let bad_primary = Arc::new(LinkState::new(
+            AdapterInfo {
+                luid: 3,
+                if_index: 0,
+                friendly_name: "DeadPrimary".into(),
+                description: "DeadPrimary".into(),
+                ipv4: Ipv4Addr::new(192, 0, 2, 1),
+                gateway: None,
+                dns_servers: Vec::new(),
+                link_speed_mbps: 100,
+                metric: 5,
+                kind: AdapterKind::Ethernet,
+            },
+            &AdapterPref {
+                enabled: true,
+                weight: 5,
+                is_primary: true,
+                data_cap_mb: None,
+            },
+        ));
+        let good_secondary = sched
+            .all_links()
+            .into_iter()
+            .find(|l| l.info.friendly_name == "Secondary")
+            .unwrap();
+        let (_stream2, chosen2) = dial_tcp_with_racing(
+            &DialTarget::Addr(dst),
+            vec![bad_primary, good_secondary],
+            &sched,
+            params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen2.info.friendly_name, "Secondary");
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn copy_split_treats_zero_byte_idle_timeout_cleanly_but_reports_first_byte_stall() {
+        use tokio::io::AsyncWriteExt;
+
+        // Case 1: 0 B sent and 0 B received hits bidi_idle_timeout -> closes cleanly as Ok((0, 0)).
+        let link1 = mock_link_for_copy_test(0);
+        let (_l_peer1, l_side1) = tokio::io::duplex(16 * 1024);
+        let (_r_peer1, r_side1) = tokio::io::duplex(16 * 1024);
+        let (lr1, lw1) = tokio::io::split(l_side1);
+        let (rr1, rw1) = tokio::io::split(r_side1);
+
+        let mut ctx1 = CopyContext::new(link1);
+        ctx1.timeouts.bidi_idle_timeout = Duration::from_millis(50);
+        ctx1.timeouts.first_byte_timeout = Duration::from_secs(5);
+        ctx1.timeouts.watchdog_interval = Duration::from_millis(15);
+
+        let res1 = copy_split_counted(lr1, lw1, rr1, rw1, ctx1).await;
+        assert_eq!(res1.unwrap(), (0, 0));
+
+        // Case 2: bytes sent with no response hits first_byte_timeout -> Err(TimedOut).
+        let link2 = mock_link_for_copy_test(0);
+        let (mut l_peer2, l_side2) = tokio::io::duplex(16 * 1024);
+        let (_r_peer2, r_side2) = tokio::io::duplex(16 * 1024);
+        let (lr2, lw2) = tokio::io::split(l_side2);
+        let (rr2, rw2) = tokio::io::split(r_side2);
+
+        let mut ctx2 = CopyContext::new(link2);
+        ctx2.timeouts.first_byte_timeout = Duration::from_millis(50);
+        ctx2.timeouts.bidi_idle_timeout = Duration::from_secs(5);
+        ctx2.timeouts.watchdog_interval = Duration::from_millis(15);
+
+        l_peer2.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let res2 = copy_split_counted(lr2, lw2, rr2, rw2, ctx2).await;
+        let err = res2.expect_err("expected first-byte stall timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

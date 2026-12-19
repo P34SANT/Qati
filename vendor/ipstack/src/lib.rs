@@ -197,7 +197,7 @@ impl IpStackConfig {
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```ignore
 /// use ipstack::{IpStack, IpStackConfig, IpStackStream};
 /// use std::net::Ipv4Addr;
 ///

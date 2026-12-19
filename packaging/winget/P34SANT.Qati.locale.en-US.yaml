@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: P34SANT.Qati
-PackageVersion: 1.0.1
+PackageVersion: 1.1.0
 PackageLocale: en-US
 Publisher: P34SANT
 PublisherUrl: https://github.com/P34SANT
@@ -19,6 +19,6 @@ Tags:
   - socks5
   - proxy
   - vpn
-ReleaseNotesUrl: https://github.com/P34SANT/Qati/releases/tag/v1.0.1
+ReleaseNotesUrl: https://github.com/P34SANT/Qati/releases/tag/v1.1.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

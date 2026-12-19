@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: P34SANT.Qati
-PackageVersion: 1.0.1
+PackageVersion: 1.1.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -8,7 +8,7 @@ NestedInstallerFiles:
     PortableCommandAlias: qati
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/P34SANT/Qati/releases/download/v1.0.1/Qati-v1.0.1-windows-x64.zip
-    InstallerSha256: E97783750692231D7D9206FC1E587BBC7BC0A10E99589FEAC56F8F6D10F2635A
+    InstallerUrl: https://github.com/P34SANT/Qati/releases/download/v1.1.0/Qati-v1.1.0-windows-x64.zip
+    InstallerSha256: 98B190D770F1946D340E50E5D006D419AEC2FF20C3FF7F3F04AF864F845F0DE1
 ManifestType: installer
 ManifestVersion: 1.6.0

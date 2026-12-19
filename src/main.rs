@@ -56,6 +56,76 @@ fn install_shutdown_handler(engine: EngineHandle) {
 #[cfg(not(windows))]
 fn install_shutdown_handler(_engine: EngineHandle) {}
 
+#[cfg(windows)]
+struct SingleInstanceGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance(headless: bool) -> Option<SingleInstanceGuard> {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const std::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut std::ffi::c_void;
+        fn ShowWindow(h_wnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    let name: Vec<u16> = "Local\\QatiSingleInstanceMutex\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if !headless {
+            let title: Vec<u16> = "Qati\0".encode_utf16().collect();
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance(_headless: bool) -> Option<()> {
+    Some(())
+}
+
 fn parse_u64_flag(args: &[String], flag: &str, default: u64) -> u64 {
     let Some(idx) = args.iter().position(|a| a == flag) else {
         return default;
@@ -88,7 +158,27 @@ fn parse_optional_port_flag(args: &[String]) -> Option<u16> {
     }
 }
 
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log_path = qati::engine::log_file_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "[PANIC] {info}");
+        }
+        prev(info);
+    }));
+}
+
 fn main() {
+    install_panic_hook();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
@@ -140,6 +230,13 @@ fn main() {
     if headless {
         attach_parent_console();
     }
+
+    let Some(_instance_guard) = acquire_single_instance(headless) else {
+        if headless {
+            eprintln!("Qati is already running.");
+        }
+        return;
+    };
 
     let has_overrides = proxy_only || boost || diag_log || custom_port.is_some();
     let persist = !headless && !has_overrides;

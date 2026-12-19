@@ -190,27 +190,29 @@ impl ProcessResolver {
     ) -> Option<ProcessInfo> {
         const TABLE_TTL: Duration = Duration::from_millis(45);
         // Fast path: only trust exact active 4-tuple from cached table so recycled ports don't misattribute.
-        if let Some(pid) = self
-            .tcp_table
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|tbl| tbl.refreshed_at.elapsed() < TABLE_TTL)
-            .and_then(|tbl| tbl.find_exact_active(local_ip, local_port, remote_ip, remote_port))
-        {
+        // Drop the read guard before resolving or acquiring any write/refresh locks (Edition 2021
+        // `if let` scrutinee temporaries otherwise live into `else` arms).
+        let fast_pid = {
+            let guard = self.tcp_table.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|tbl| tbl.refreshed_at.elapsed() < TABLE_TTL)
+                .and_then(|tbl| tbl.find_exact_active(local_ip, local_port, remote_ip, remote_port))
+        };
+        if let Some(pid) = fast_pid {
             return self.resolve_pid(pid);
         }
 
         let pid = {
             let _sf = self.tcp_refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pid) = self
-                .tcp_table
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .filter(|tbl| tbl.refreshed_at.elapsed() < Duration::from_millis(12))
-                .and_then(|tbl| tbl.find(local_ip, local_port, remote_ip, remote_port))
-            {
+            let cached_pid = {
+                let guard = self.tcp_table.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .filter(|tbl| tbl.refreshed_at.elapsed() < Duration::from_millis(12))
+                    .and_then(|tbl| tbl.find(local_ip, local_port, remote_ip, remote_port))
+            };
+            if let Some(pid) = cached_pid {
                 Some(pid)
             } else if let Some(fresh) = snapshot_tcp_table() {
                 let p = fresh.find(local_ip, local_port, remote_ip, remote_port);
@@ -237,26 +239,27 @@ impl ProcessResolver {
     #[cfg(windows)]
     pub fn lookup_udp(&self, local_ip: Ipv4Addr, local_port: u16) -> Option<ProcessInfo> {
         const TABLE_TTL: Duration = Duration::from_millis(45);
-        if let Some(pid) = self
-            .udp_table
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|tbl| tbl.refreshed_at.elapsed() < TABLE_TTL)
-            .and_then(|tbl| tbl.find(local_ip, local_port))
-        {
+        // Drop the read guard before resolving or acquiring any write/refresh locks.
+        let fast_pid = {
+            let guard = self.udp_table.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|tbl| tbl.refreshed_at.elapsed() < TABLE_TTL)
+                .and_then(|tbl| tbl.find(local_ip, local_port))
+        };
+        if let Some(pid) = fast_pid {
             return self.resolve_pid(pid);
         }
         let pid = {
             let _sf = self.udp_refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pid) = self
-                .udp_table
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .filter(|tbl| tbl.refreshed_at.elapsed() < Duration::from_millis(12))
-                .and_then(|tbl| tbl.find(local_ip, local_port))
-            {
+            let cached_pid = {
+                let guard = self.udp_table.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .filter(|tbl| tbl.refreshed_at.elapsed() < Duration::from_millis(12))
+                    .and_then(|tbl| tbl.find(local_ip, local_port))
+            };
+            if let Some(pid) = cached_pid {
                 Some(pid)
             } else if let Some(fresh) = snapshot_udp_table() {
                 let p = fresh.find(local_ip, local_port);
@@ -661,6 +664,7 @@ impl PolicyRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn self_pid_is_dropped_to_prevent_loops() {
@@ -732,5 +736,136 @@ mod tests {
         let procs = list_running_processes();
         assert!(!procs.is_empty());
         println!("Enumerated {} unique running processes.", procs.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_lookup_tcp_resolves_self_without_deadlock() {
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let srv_addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(srv_addr).expect("connect loopback");
+        let (_accepted, _) = listener.accept().expect("accept loopback");
+        let local_port = match client.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4.port(),
+            SocketAddr::V6(_) => panic!("expected ipv4"),
+        };
+
+        let resolver = Arc::new(ProcessResolver::new());
+        let r_clone = resolver.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let cold = r_clone.lookup_tcp(
+                Ipv4Addr::LOCALHOST,
+                local_port,
+                Ipv4Addr::LOCALHOST,
+                srv_addr.port(),
+            );
+            let warm = r_clone.lookup_tcp(
+                Ipv4Addr::LOCALHOST,
+                local_port,
+                Ipv4Addr::LOCALHOST,
+                srv_addr.port(),
+            );
+            std::thread::sleep(Duration::from_millis(55));
+            let stale_refresh = r_clone.lookup_tcp(
+                Ipv4Addr::LOCALHOST,
+                local_port,
+                Ipv4Addr::LOCALHOST,
+                srv_addr.port(),
+            );
+            let _ = tx.send((cold, warm, stale_refresh));
+        });
+
+        let (cold, warm, stale_refresh) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("lookup_tcp deadlocked!");
+        let expected_pid = std::process::id();
+        assert_eq!(cold.expect("cold tcp pid").pid, expected_pid);
+        assert_eq!(warm.expect("warm tcp pid").pid, expected_pid);
+        assert_eq!(stale_refresh.expect("refreshed tcp pid").pid, expected_pid);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_lookup_udp_resolves_self_without_deadlock() {
+        use std::net::{SocketAddr, UdpSocket};
+        use std::sync::mpsc;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        let local_port = match sock.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4.port(),
+            SocketAddr::V6(_) => panic!("expected ipv4"),
+        };
+
+        let resolver = Arc::new(ProcessResolver::new());
+        let r_clone = resolver.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let cold = r_clone.lookup_udp(Ipv4Addr::LOCALHOST, local_port);
+            let warm = r_clone.lookup_udp(Ipv4Addr::LOCALHOST, local_port);
+            std::thread::sleep(Duration::from_millis(55));
+            let stale_refresh = r_clone.lookup_udp(Ipv4Addr::LOCALHOST, local_port);
+            let _ = tx.send((cold, warm, stale_refresh));
+        });
+
+        let (cold, warm, stale_refresh) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("lookup_udp deadlocked!");
+        let expected_pid = std::process::id();
+        assert_eq!(cold.expect("cold udp pid").pid, expected_pid);
+        assert_eq!(warm.expect("warm udp pid").pid, expected_pid);
+        assert_eq!(stale_refresh.expect("refreshed udp pid").pid, expected_pid);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_concurrent_burst_lookup_no_deadlock() {
+        use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp listener");
+        let srv_addr = listener.local_addr().unwrap();
+        let tcp_client = TcpStream::connect(srv_addr).expect("connect tcp");
+        let (_accepted, _) = listener.accept().expect("accept tcp");
+        let tcp_port = match tcp_client.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4.port(),
+            SocketAddr::V6(_) => panic!("expected ipv4"),
+        };
+
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        let udp_port = match udp_sock.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4.port(),
+            SocketAddr::V6(_) => panic!("expected ipv4"),
+        };
+
+        let resolver = Arc::new(ProcessResolver::new());
+        let expected_pid = std::process::id();
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..16 {
+            let r = resolver.clone();
+            let tx = tx.clone();
+            let srv_port = srv_addr.port();
+            std::thread::spawn(move || {
+                for _ in 0..5 {
+                    let t = r
+                        .lookup_tcp(Ipv4Addr::LOCALHOST, tcp_port, Ipv4Addr::LOCALHOST, srv_port)
+                        .expect("tcp pid");
+                    assert_eq!(t.pid, expected_pid);
+                    let u = r
+                        .lookup_udp(Ipv4Addr::LOCALHOST, udp_port)
+                        .expect("udp pid");
+                    assert_eq!(u.pid, expected_pid);
+                }
+                let _ = tx.send(());
+            });
+        }
+        drop(tx);
+        for _ in 0..16 {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("concurrent lookup burst deadlocked or timed out!");
+        }
     }
 }

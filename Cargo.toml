@@ -1,6 +1,6 @@
 [package]
 name = "qati"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 build = "build.rs"
 description = "Combine multiple internet connections on Windows (USB phones, Wi-Fi, Ethernet) into faster downloads, plus an embeddable Rust multi-WAN engine."
@@ -38,7 +38,7 @@ test = false
 tokio = { version = "1", features = ["full"] }
 socket2 = "0.6"
 tun = { version = "0.8", features = ["async"] }
-ipstack = { path = "vendor/ipstack", version = "1.0.2" }
+ipstack = { path = "vendor/ipstack", version = "1.1.0" }
 iced = { version = "0.14", features = ["tokio", "canvas"], optional = true }
 tray-icon = { version = "0.28", optional = true }
 serde = { version = "1", features = ["derive"] }

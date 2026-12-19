@@ -14,7 +14,7 @@ const SBD_CORR_THRESHOLD: f64 = 0.72;
 const STALL_TRIGGER_TICKS: u32 = 8; // 2.0s @ 250ms (using raw delta so stalls catch fast)
 const DECAY_TRIGGER_TICKS: u32 = 32; // 8s @ 250ms sustained below 45% of stale peak
 const SINGLE_STREAM_HINT_TICKS: u32 = 16; // 4s @ 250ms
-const MIN_BULK_CAP: usize = 2;
+const MIN_BULK_CAP: usize = 4;
 const DEFAULT_BULK_CAP: usize = 6;
 const MAX_BULK_CAP: usize = 16;
 const SOFT_DRAIN_MS: u64 = 4_000;
@@ -387,9 +387,9 @@ impl Autopilot {
             let smooth = l.rx_bps.load(Relaxed).saturating_add(l.tx_bps.load(Relaxed));
             let raw = l.recent_delta_bps.load(Relaxed);
             if raw != u64::MAX {
-                raw >= 64 * 1024 && smooth >= 32 * 1024
+                raw >= 128 * 1024 && smooth >= 256 * 1024
             } else {
-                smooth >= 64 * 1024
+                smooth >= 256 * 1024
             }
         };
 
@@ -401,6 +401,11 @@ impl Autopilot {
             let sibling_flowing = enabled_healthy
                 .iter()
                 .any(|other| !Arc::ptr_eq(other, link) && is_live_flowing(other));
+            let min_other_bloat = enabled_healthy
+                .iter()
+                .filter(|other| !Arc::ptr_eq(other, link))
+                .map(|other| other.bloat_ratio())
+                .reduce(f64::min);
             let key = track_key(link);
             let tr = tracks.entry(key).or_default();
             tr.if_index = link.info.if_index;
@@ -493,6 +498,8 @@ impl Autopilot {
                 tr.stall_ticks = tr.stall_ticks.saturating_add(1);
                 if (dead_stall || tr.stall_ticks >= STALL_TRIGGER_TICKS) && sibling_flowing {
                     link.soft_drain_until_ms.store(now + SOFT_DRAIN_MS, Relaxed);
+                    tr.stall_ticks = 0;
+                    tr.zero_delta_ticks = 0;
                     if stalled_name.is_none() {
                         stalled_name = Some(link.info.friendly_name.clone());
                     }
@@ -518,6 +525,13 @@ impl Autopilot {
             }
 
             // 5. AIMD Concurrency Hill-Climbing (every 2.0s = 8 ticks, ONLY when steady).
+            let throughput_dropping = tr.last_eval_bps >= 256 * 1024
+                && total_bps < (tr.last_eval_bps.saturating_mul(85)) / 100;
+            let severe_bloat = bloat >= 9.0 || (bloat >= 4.5 && throughput_dropping);
+            let relative_congestion = (bloat >= 5.5
+                && throughput_dropping
+                && min_other_bloat.unwrap_or(bloat) + 2.0 < bloat)
+                || (bloat >= 9.5 && min_other_bloat.unwrap_or(bloat) + 3.0 < bloat);
             tr.eval_ticks = tr.eval_ticks.saturating_add(1);
             if tr.eval_ticks >= 8 {
                 tr.eval_ticks = 0;
@@ -525,7 +539,7 @@ impl Autopilot {
                     tr.bloat_backoff_cooldown -= 1;
                 }
                 let cur_cap = link.target_bulk_cap.load(Relaxed).clamp(MIN_BULK_CAP, MAX_BULK_CAP);
-                if !ramping && bloat >= 2.25 {
+                if !ramping && severe_bloat {
                     // Severe tower/router bufferbloat -> shed concurrency once, then wait 1 cycle
                     // so a single slow-decaying RTT spike doesn't collapse cap to MIN_BULK_CAP.
                     if tr.bloat_backoff_cooldown == 0 {
@@ -533,10 +547,10 @@ impl Autopilot {
                         link.target_bulk_cap.store(next_cap, Relaxed);
                         tr.bloat_backoff_cooldown = 2;
                     }
-                    if congested_name.is_none() {
+                    if relative_congestion && congested_name.is_none() {
                         congested_name = Some(link.info.friendly_name.clone());
                     }
-                } else if !ramping && bulk >= cur_cap && bloat < 1.45 {
+                } else if !ramping && bulk >= cur_cap && bloat < 3.0 {
                     let grew = tr.last_eval_bps == 0
                         || total_bps >= (tr.last_eval_bps.saturating_mul(105) / 100);
                     let per_flow_bps = total_bps / bulk.max(1) as u64;
@@ -546,11 +560,15 @@ impl Autopilot {
                         let next_cap = (cur_cap + 1).min(MAX_BULK_CAP);
                         link.target_bulk_cap.store(next_cap, Relaxed);
                     }
-                } else if !ramping && bloat < 1.35 && cur_cap < DEFAULT_BULK_CAP {
+                } else if !ramping
+                    && !throughput_dropping
+                    && bloat < 5.0
+                    && cur_cap < DEFAULT_BULK_CAP
+                {
                     link.target_bulk_cap.store(cur_cap + 1, Relaxed);
                 }
                 tr.last_eval_bps = total_bps;
-            } else if !ramping && bloat >= 2.25 && congested_name.is_none() {
+            } else if !ramping && relative_congestion && congested_name.is_none() {
                 congested_name = Some(link.info.friendly_name.clone());
             }
         }
@@ -879,5 +897,83 @@ mod tests {
             assert_eq!(tr.backoff_level, 0);
             assert!(tr.distinct_fail_ips.is_empty());
         }
+    }
+
+    #[test]
+    fn normal_cellular_load_bloat_does_not_collapse_bulk_cap() {
+        let ap = Autopilot::new();
+        let cellular = mock_link("Cellular4G", 10);
+        cellular.active_bulk_conns.store(4, Relaxed);
+        cellular.probe_rtprop_ms.store(48, Relaxed);
+        cellular.probe_peak_rtt_ms.store(320, Relaxed); // bloat ~ 3.72
+
+        for i in 0..48u64 {
+            cellular.rx_bps.store(3_000_000 + i * 10_000, Relaxed);
+            cellular.recent_delta_bps.store(3_000_000, Relaxed);
+            ap.tick_at(std::slice::from_ref(&cellular), 0.25, 1_000 + i * 250);
+        }
+
+        assert_eq!(
+            cellular.target_bulk_cap.load(Relaxed),
+            DEFAULT_BULK_CAP,
+            "steady/growing 4G load must not collapse target_bulk_cap due to normal bufferbloat"
+        );
+    }
+
+    #[test]
+    fn bursty_low_rate_keepalive_does_not_false_soft_drain_healthy_adapter() {
+        let ap = Autopilot::new();
+        let eth2 = mock_link("Ethernet 2", 10);
+        let eth5 = mock_link("Ethernet 5", 11);
+
+        eth2.active_bulk_conns.store(1, Relaxed);
+        eth2.probe_rtprop_ms.store(60, Relaxed);
+        eth2.probe_peak_rtt_ms.store(80, Relaxed);
+        eth5.active_bulk_conns.store(1, Relaxed);
+
+        let links = [eth2.clone(), eth5.clone()];
+        // Past the 6s ramp-up window, eth5 moves ~130 KB/s trickle while eth2 sits idle on keep-alive.
+        for i in 0..48u64 {
+            eth2.rx_bps.store(0, Relaxed);
+            eth2.recent_delta_bps.store(0, Relaxed);
+            eth5.rx_bps.store(130 * 1024, Relaxed);
+            eth5.recent_delta_bps.store(130 * 1024, Relaxed);
+            ap.tick_at(&links, 0.25, 1_000 + i * 250);
+        }
+
+        assert_eq!(
+            eth2.soft_drain_until_ms.load(Relaxed),
+            0,
+            "idle keep-alive on healthy eth2 must not false-drain during low-rate sibling trickle"
+        );
+    }
+
+    #[test]
+    fn cellular_high_bloat_steady_throughput_recovers_cap_and_avoids_banner_spam() {
+        let ap = Autopilot::new();
+        let cellular = mock_link("Ethernet 2", 10);
+        cellular.active_bulk_conns.store(4, Relaxed);
+        cellular.target_bulk_cap.store(4, Relaxed);
+        cellular.probe_rtprop_ms.store(60, Relaxed);
+        cellular.probe_peak_rtt_ms.store(380, Relaxed); // 4.2x bloat, steady cellular queue
+
+        for i in 0..48u64 {
+            cellular.rx_bps.store(3_000_000, Relaxed);
+            cellular.recent_delta_bps.store(3_000_000, Relaxed);
+            ap.tick_at(std::slice::from_ref(&cellular), 0.25, 1_000 + i * 250);
+        }
+
+        assert_eq!(
+            cellular.target_bulk_cap.load(Relaxed),
+            DEFAULT_BULK_CAP,
+            "steady cellular throughput at 4.2x bloat must recover target_bulk_cap toward DEFAULT_BULK_CAP"
+        );
+        assert!(
+            ap.diagnosis()
+                .as_deref()
+                .is_none_or(|d| !d.contains("congested")),
+            "steady high-speed link should not spam congestion banner: {:?}",
+            ap.diagnosis()
+        );
     }
 }

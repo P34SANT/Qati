@@ -201,11 +201,15 @@ impl LinkState {
         let p_prop = self.probe_rtprop_ms.load(Relaxed);
         let p_peak = self.probe_peak_rtt_ms.load(Relaxed);
         if p_prop > 0 && p_peak > 0 {
-            return ((p_peak as f64) / (p_prop.max(5) as f64)).clamp(1.0, 10.0);
+            let queue_ms = p_peak.saturating_sub(p_prop) as f64;
+            let base_ms = p_prop.max(100) as f64;
+            return (1.0 + queue_ms / base_ms).clamp(1.0, 10.0);
         }
-        let peak = self.peak_rtt_ms.load(Relaxed).max(1) as f64;
-        let prop = self.rtprop_ms.load(Relaxed).max(5) as f64;
-        (peak / prop).clamp(1.0, 10.0)
+        let peak = self.peak_rtt_ms.load(Relaxed);
+        let prop = self.rtprop_ms.load(Relaxed);
+        let queue_ms = peak.saturating_sub(prop) as f64;
+        let base_ms = prop.max(100) as f64;
+        (1.0 + queue_ms / base_ms).clamp(1.0, 10.0)
     }
 
     pub fn record_bandit_reward(&self, bps: u64, sample_weight: f64) {
@@ -1159,8 +1163,8 @@ fn bbr_headroom_cost(link: &LinkState, now: u64) -> f64 {
     // (e.g., 25 MB/s Wi-Fi + 1 MB/s 4G) distribute flows proportionally to actual bandwidth.
     let bw_factor = ((btlbw / (DEFAULT_BTLBW_FLOOR_BPS as f64)).powf(0.85) * w_mult).clamp(0.20, 16.0);
     let soft_drained = link.is_soft_drained(now);
-    let bloat = link.bloat_ratio().min(5.0);
-    let bloat_penalty = 1.0 + (bloat - 1.0) * 0.45;
+    let bloat = link.bloat_ratio().min(4.0);
+    let bloat_penalty = 1.0 + (bloat - 1.0) * 0.25;
 
     let effective_load = link.effective_load();
     if effective_load == 0 {
@@ -1196,8 +1200,8 @@ fn ucb1_score(link: &LinkState, total_pulls: f64, now: u64) -> f64 {
     };
     let explore = 0.65 * ((total_pulls.ln().max(0.0)) / (stats.pulls + 0.5)).sqrt();
     let w_mult = (link.weight.load(Relaxed).max(1) as f64) / 5.0;
-    let bloat = link.bloat_ratio().min(5.0);
-    let bloat_pen = (bloat - 1.0) * 0.25 * mean_reward.max(0.5);
+    let bloat = link.bloat_ratio().min(4.0);
+    let bloat_pen = (bloat - 1.0) * 0.18 * mean_reward.max(0.5);
     let target_cap = link.target_bulk_cap.load(Relaxed).max(2);
     let cap_pen = if effective_load >= target_cap {
         0.5 * mean_reward.max(0.5)
@@ -1464,5 +1468,28 @@ mod tests {
         drop(g);
         assert_eq!(link.active_conns.load(Relaxed), 0);
         assert_eq!(link.active_bulk_conns.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn bloat_ratio_fair_across_different_idle_baselines() {
+        let fast_idle = LinkState::new(mock_adapter("Eth2", 1, 2), &AdapterPref::default());
+        fast_idle.probe_rtprop_ms.store(48, Relaxed);
+        fast_idle.probe_peak_rtt_ms.store(250, Relaxed); // 202ms queue
+
+        let slow_idle = LinkState::new(mock_adapter("Eth8", 2, 3), &AdapterPref::default());
+        slow_idle.probe_rtprop_ms.store(145, Relaxed);
+        slow_idle.probe_peak_rtt_ms.store(450, Relaxed); // 305ms queue
+
+        assert!(
+            fast_idle.bloat_ratio() < slow_idle.bloat_ratio(),
+            "lower queued latency link (fast_idle={:.2}) must not score worse than higher queued latency link (slow_idle={:.2})",
+            fast_idle.bloat_ratio(),
+            slow_idle.bloat_ratio()
+        );
+
+        let sbd_link = LinkState::new(mock_adapter("Sbd", 3, 4), &AdapterPref::default());
+        sbd_link.probe_rtprop_ms.store(30, Relaxed);
+        sbd_link.probe_peak_rtt_ms.store(80, Relaxed);
+        assert!((sbd_link.bloat_ratio() - 1.5).abs() < 0.01);
     }
 }

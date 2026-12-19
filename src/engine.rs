@@ -53,6 +53,13 @@ pub fn diag_log_dir() -> PathBuf {
     PathBuf::from("logs")
 }
 
+pub fn log_file_path() -> PathBuf {
+    if let Some(dir) = QatiConfig::config_path().parent() {
+        return dir.join("qati-last.log");
+    }
+    PathBuf::from("qati-last.log")
+}
+
 fn emit_session_header(
     telemetry: &TelemetryHub,
     scheduler: &Scheduler,
@@ -134,6 +141,7 @@ pub struct EngineHandle {
     running: Arc<AtomicBool>,
     vpn_active: Arc<AtomicBool>,
     proxy_active: Arc<AtomicBool>,
+    transition_seq: Arc<AtomicU64>,
     is_elevated: bool,
     runtime: Arc<Mutex<Option<ManagedRuntime>>>,
 }
@@ -158,9 +166,7 @@ impl EngineHandle {
         let scheduler = Scheduler::new(initial_cfg.scheduler_mode);
         let telemetry = TelemetryHub::new();
         if enable_file_log {
-            if let Some(dir) = QatiConfig::config_path().parent() {
-                telemetry.enable_file_log(dir.join("qati-last.log"));
-            }
+            telemetry.enable_file_log(log_file_path());
         }
         if initial_cfg.diagnostic_log {
             let _ = telemetry.set_diagnostic_logging(true, diag_log_dir());
@@ -202,6 +208,7 @@ impl EngineHandle {
         let proxy_active = Arc::new(AtomicBool::new(false));
         let active_session_id = Arc::new(AtomicU64::new(0));
         let session_seq = Arc::new(AtomicU64::new(0));
+        let transition_seq = Arc::new(AtomicU64::new(0));
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
@@ -225,6 +232,7 @@ impl EngineHandle {
             proxy_active: proxy_active.clone(),
             active_session_id,
             session_seq,
+            transition_seq: transition_seq.clone(),
             elevated,
             persist: persist_config,
         };
@@ -242,6 +250,7 @@ impl EngineHandle {
             running,
             vpn_active,
             proxy_active,
+            transition_seq,
             is_elevated: elevated,
             runtime: Arc::new(Mutex::new(Some(ManagedRuntime(Some(rt))))),
         }
@@ -292,6 +301,10 @@ impl EngineHandle {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Relaxed)
+    }
+
+    pub fn transition_seq(&self) -> u64 {
+        self.transition_seq.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn set_diagnostic_log(&self, enabled: bool) {
@@ -444,6 +457,7 @@ struct OrchestratorCtx {
     proxy_active: Arc<AtomicBool>,
     active_session_id: Arc<AtomicU64>,
     session_seq: Arc<AtomicU64>,
+    transition_seq: Arc<AtomicU64>,
     elevated: bool,
     persist: bool,
 }
@@ -481,10 +495,11 @@ async fn run_orchestrator(mut ctx: OrchestratorCtx) {
 
     let mut active: Option<ActiveSession> = None;
     let mut metrics_tick = tokio::time::interval(Duration::from_millis(250));
-    let mut conga_tick = tokio::time::interval(Duration::from_millis(1500));
+    let mut conga_tick = tokio::time::interval(Duration::from_millis(2500));
     conga_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_tick = Instant::now();
     let mut tick_count: u64 = 0;
+    let mut diag_tail_ticks: u8 = 0;
 
     loop {
         tokio::select! {
@@ -496,48 +511,62 @@ async fn run_orchestrator(mut ctx: OrchestratorCtx) {
                 ctx.telemetry.tick_app_metrics(elapsed);
                 tick_count = tick_count.wrapping_add(1);
                 if tick_count.is_multiple_of(4) && ctx.telemetry.is_diag_enabled() {
-                    let summary = ctx.scheduler.snapshot_adapters();
-                    let diag_msg = ctx.scheduler.autopilot().diagnosis();
-                    let ipstack_tcp = ipstack::active_tcp_sessions();
-                    let now_u64 = crate::scheduler::now_ms();
-                    let adapters_json: Vec<serde_json::Value> = ctx
-                        .scheduler
-                        .all_links()
-                        .iter()
-                        .map(|l| {
-                            let info = l.current_info();
-                            serde_json::json!({
-                                "name": info.friendly_name,
-                                "if_idx": info.if_index,
-                                "ip": info.ipv4.to_string(),
-                                "health": l.health(now_u64).label(),
-                                "rx_bps": l.rx_bps.load(Relaxed),
-                                "tx_bps": l.tx_bps.load(Relaxed),
-                                "conns": l.active_conns.load(Relaxed),
-                                "bulk": l.active_bulk_conns.load(Relaxed),
-                                "rtt_ms": if l.has_rtt_sample.load(Relaxed) { l.ewma_rtt_ms.load(Relaxed) } else { 0 },
-                                "probe_rtt_ms": l.probe_ewma_rtt_ms.load(Relaxed),
-                                "btlbw_bps": l.btlbw_bps.load(Relaxed),
-                                "bloat_x10": if l.has_rtt_sample.load(Relaxed) { (l.bloat_ratio() * 10.0).round() as u32 } else { 0 },
-                                "cap": l.target_bulk_cap.load(Relaxed),
-                                "ramping": l.ramping_up.load(Relaxed),
-                                "sbd": l.shared_bottleneck.load(Relaxed),
-                                "cooldown_ms": l.cooldown_until_ms.load(Relaxed).saturating_sub(now_u64),
-                                "soft_drain_ms": l.soft_drain_until_ms.load(Relaxed).saturating_sub(now_u64),
+                    let is_active = active.is_some()
+                        || ctx
+                            .scheduler
+                            .all_links()
+                            .iter()
+                            .any(|l| l.active_conns.load(Relaxed) > 0);
+                    if is_active {
+                        diag_tail_ticks = 3;
+                    }
+                    if is_active || diag_tail_ticks > 0 {
+                        if !is_active {
+                            diag_tail_ticks = diag_tail_ticks.saturating_sub(1);
+                        }
+                        let summary = ctx.scheduler.snapshot_adapters();
+                        let diag_msg = ctx.scheduler.autopilot().diagnosis();
+                        let ipstack_tcp = ipstack::active_tcp_sessions();
+                        let now_u64 = crate::scheduler::now_ms();
+                        let adapters_json: Vec<serde_json::Value> = ctx
+                            .scheduler
+                            .all_links()
+                            .iter()
+                            .map(|l| {
+                                let info = l.current_info();
+                                serde_json::json!({
+                                    "name": info.friendly_name,
+                                    "if_idx": info.if_index,
+                                    "ip": info.ipv4.to_string(),
+                                    "health": l.health(now_u64).label(),
+                                    "rx_bps": l.rx_bps.load(Relaxed),
+                                    "tx_bps": l.tx_bps.load(Relaxed),
+                                    "conns": l.active_conns.load(Relaxed),
+                                    "bulk": l.active_bulk_conns.load(Relaxed),
+                                    "rtt_ms": if l.has_rtt_sample.load(Relaxed) { l.ewma_rtt_ms.load(Relaxed) } else { 0 },
+                                    "probe_rtt_ms": l.probe_ewma_rtt_ms.load(Relaxed),
+                                    "btlbw_bps": l.btlbw_bps.load(Relaxed),
+                                    "bloat_x10": if l.has_rtt_sample.load(Relaxed) { (l.bloat_ratio() * 10.0).round() as u32 } else { 0 },
+                                    "cap": l.target_bulk_cap.load(Relaxed),
+                                    "ramping": l.ramping_up.load(Relaxed),
+                                    "sbd": l.shared_bottleneck.load(Relaxed),
+                                    "cooldown_ms": l.cooldown_until_ms.load(Relaxed).saturating_sub(now_u64),
+                                    "soft_drain_ms": l.soft_drain_until_ms.load(Relaxed).saturating_sub(now_u64),
+                                })
                             })
-                        })
-                        .collect();
-                    ctx.telemetry.record_diag(
-                        "tick_1s",
-                        serde_json::json!({
-                            "rx_bps": summary.total_rx_bps,
-                            "tx_bps": summary.total_tx_bps,
-                            "conns": summary.total_active_conns,
-                            "ipstack_tcp": ipstack_tcp,
-                            "diag": diag_msg,
-                            "adapters": adapters_json,
-                        }),
-                    );
+                            .collect();
+                        ctx.telemetry.record_diag(
+                            "tick_1s",
+                            serde_json::json!({
+                                "rx_bps": summary.total_rx_bps,
+                                "tx_bps": summary.total_tx_bps,
+                                "conns": summary.total_active_conns,
+                                "ipstack_tcp": ipstack_tcp,
+                                "diag": diag_msg,
+                                "adapters": adapters_json,
+                            }),
+                        );
+                    }
                 }
                 if active.as_ref().is_some_and(|s| s.tasks.iter().all(|t| t.is_finished())) {
                     if let Some(sess) = active.take() {
@@ -564,7 +593,7 @@ async fn run_orchestrator(mut ctx: OrchestratorCtx) {
                         let prev_failed = link.consecutive_fails.load(Relaxed) > 0;
                         let baseline_rtt = link.probe_rtprop_ms.load(Relaxed);
                         tokio::spawn(async move {
-                            if let Some(rtt) = probe_adapter_conga(&link.info, Duration::from_millis(1200)).await {
+                            if let Some(rtt) = probe_adapter_conga(&link.info, Duration::from_millis(2400)).await {
                                 sched.record_probe_rtt(&link, rtt);
                                 if tel.is_diag_enabled()
                                     && (prev_failed
@@ -702,11 +731,13 @@ async fn run_orchestrator(mut ctx: OrchestratorCtx) {
                             ctx.proxy_active.store(false, Relaxed);
                         }
                         if active.is_some() {
+                            ctx.transition_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                             continue;
                         }
                         if let Ok((sess, _)) = try_start_session(ctx.session_start_ctx()).await {
                             active = Some(sess);
                         }
+                        ctx.transition_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
                     EngineCommand::StartReady(reply) => {
                         if active.as_ref().is_some_and(|s| s.tasks.iter().all(|t| t.is_finished())) {
@@ -718,27 +749,30 @@ async fn run_orchestrator(mut ctx: OrchestratorCtx) {
                             ctx.proxy_active.store(false, Relaxed);
                         }
                         if active.is_some() {
+                            ctx.transition_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                             let _ = reply.send(Ok(ctx.actual_proxy_addr.read().ok().and_then(|g| *g)));
                             continue;
                         }
-                        match try_start_session(ctx.session_start_ctx()).await {
+                        let res = match try_start_session(ctx.session_start_ctx()).await {
                             Ok((sess, bound)) => {
                                 active = Some(sess);
-                                let _ = reply.send(Ok(bound));
+                                Ok(bound)
                             }
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                            }
-                        }
+                            Err(e) => Err(e),
+                        };
+                        ctx.transition_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        let _ = reply.send(res);
                     }
                     EngineCommand::Stop => {
                         if let Some(sess) = active.take() {
                             sess.stop(&ctx.telemetry, &ctx.actual_proxy_addr, &ctx.active_session_id).await;
                         }
+                        diag_tail_ticks = 3;
                         ctx.running.store(false, Relaxed);
                         ctx.vpn_active.store(false, Relaxed);
                         ctx.proxy_active.store(false, Relaxed);
                         ctx.telemetry.set_status("Stopped — normal Windows routing restored");
+                        ctx.transition_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
                     EngineCommand::RefreshAdapters => {
                         match tokio::task::spawn_blocking(discover_adapters_checked).await {
@@ -1414,6 +1448,8 @@ async fn try_start_session(ctx: SessionStartCtx<'_>) -> io::Result<(ActiveSessio
 
     ctx.running.store(true, Relaxed);
     ctx.telemetry.set_status(format!("Running — {}", cfg.output_mode.title()));
+    ctx.telemetry
+        .push_log(LogLevel::Info, format!("Engine running — {}", cfg.output_mode.title()));
     if ctx.telemetry.is_diag_enabled() {
         let active_adapters: Vec<serde_json::Value> = ctx
             .scheduler

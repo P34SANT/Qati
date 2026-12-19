@@ -1,7 +1,7 @@
 [package]
 edition = "2024"
 name = "ipstack"
-version = "1.0.2"
+version = "1.1.0"
 authors = ["Narrowlink <opensource@narrowlink.com>"]
 description = "Asynchronous lightweight userspace implementation of TCP/IP stack for Tun device"
 license = "Apache-2.0"

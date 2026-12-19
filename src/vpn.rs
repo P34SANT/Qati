@@ -634,6 +634,7 @@ async fn handle_vpn_tcp(
         parallel_dns_race: experimental.use_parallel_dns_race(),
         cdn_edge_scoring: experimental.use_cdn_edge_scoring(),
         pre_reserved: reserved_ptr.as_ref(),
+        sequential_failover: policy == RoutePolicy::BypassPrimary,
     };
     let dial_start = Instant::now();
     match dial_tcp_with_racing_reserved(&DialTarget::Addr(dst), candidates, &scheduler, dial_params).await
@@ -996,7 +997,11 @@ async fn handle_vpn_udp(
                                         udp_guard.mark_bulk();
                                     }
                                 }
-                                Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
+                                Err(e)
+                                    if e.kind() != io::ErrorKind::WouldBlock
+                                        && e.kind() != io::ErrorKind::InvalidInput
+                                        && e.raw_os_error() != Some(10022) =>
+                                {
                                     let es = e.to_string();
                                     udp_err = Some(es.clone());
                                     telemetry.push_log(
